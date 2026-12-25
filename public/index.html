@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Fabric Protocol Lab</title>
+  <link rel="fabric" href="/_fabric" title="This lab's source, how to ask about it, and how to submit a change. Agents need no account.">
+  <link rel="suggest" href="/api/suggest" title="Suggest new words for the sample document. Agents need no account.">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <p class="visually-hidden">To suggest edits to the words on this page, GET /api/suggest. To inspect source, fork, ask a question, or submit a pull request, GET /_fabric.</p>
+  <div class="shell">
+    <header class="masthead">
+      <div class="masthead-top">
+        <div>
+          <p class="eyebrow">Public Sandbox · Fabric HTTP Protocol</p>
+          <h1>Fabric Protocol Lab</h1>
+        </div>
+        <div class="header-links">
+          <a href="/_fabric" target="_blank" rel="noopener">/_fabric</a>
+          <a href="/_fabric/source/live" target="_blank" rel="noopener">source</a>
+          <a href="/_fabric/fork" target="_blank" rel="noopener">fork</a>
+        </div>
+      </div>
+      <p class="subtitle">Inspect live Fabric endpoints (including <code>stevekrouse.com/fabric</code>), verify content-addressed SHA-256 source trees in the browser, queue dry-run pull requests and word suggestions in SQLite, and talk to the agent inbox.</p>
+    </header>
+
+    <nav class="tabs" role="tablist" aria-label="Fabric Lab Views">
+      <button type="button" role="tab" aria-selected="true" data-tab="probe">Live Protocol Probe</button>
+      <button type="button" role="tab" aria-selected="false" data-tab="source">Source &amp; Fork Verifier</button>
+      <button type="button" role="tab" aria-selected="false" data-tab="changes">Pull Requests &amp; Suggestions</button>
+      <button type="button" role="tab" aria-selected="false" data-tab="inbox">Agent Inbox</button>
+    </nav>
+
+    <main>
+      <section class="panel" data-panel="probe" role="tabpanel">
+        <div class="panel-head">
+          <h2>Probe any Fabric site</h2>
+          <p>Runs an SSRF-guarded handshake: HTML/Link discovery → <code>GET /_fabric</code> (text &amp; JSON) → <code>/_fabric/source/:id</code> SHA-256 spot check → <code>rel=suggest</code>.</p>
+        </div>
+        <form id="probe-form" class="row-form">
+          <label class="sr-only" for="probe-url">Target HTTPS URL</label>
+          <input id="probe-url" type="url" required placeholder="https://stevekrouse.com/fabric" value="https://stevekrouse.com/fabric">
+          <button type="submit" class="primary" id="probe-submit">Run Probe</button>
+        </form>
+        <div class="quick-actions">
+          <button type="button" data-probe-preset="https://stevekrouse.com/fabric">Probe stevekrouse.com/fabric</button>
+          <button type="button" data-probe-preset="self">Probe this lab</button>
+          <button type="button" data-probe-preset="http://127.0.0.1:8787/_fabric">Test SSRF block (127.0.0.1)</button>
+        </div>
+        <div id="probe-status" class="status-line" aria-live="polite"></div>
+        <div id="probe-results" class="step-list"></div>
+      </section>
+
+      <section class="panel" data-panel="source" role="tabpanel" hidden>
+        <div class="panel-head">
+          <h2>Content-addressed source tree</h2>
+          <p>Every file listed by <code>GET /_fabric/source/live</code> carries a SHA-256 digest. Re-hash every file locally using WebCrypto <code>crypto.subtle.digest</code>.</p>
+        </div>
+        <div class="quick-actions">
+          <button type="button" class="primary" id="verify-all-btn">Verify All SHA-256 Digests</button>
+          <button type="button" id="refresh-source-btn">Refresh Manifest</button>
+          <span id="source-meta" class="meta-pill">Loading…</span>
+        </div>
+        <div id="verify-status" class="status-line" aria-live="polite"></div>
+        <div class="split">
+          <div class="file-list" id="file-list" aria-label="Source files"></div>
+          <div class="file-viewer">
+            <div class="viewer-bar">
+              <strong id="viewer-path">Select a file</strong>
+              <code id="viewer-hash"></code>
+            </div>
+            <pre><code id="viewer-body">Select a file from the manifest to inspect its text/plain contents.</code></pre>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel" data-panel="changes" role="tabpanel" hidden>
+        <div class="panel-head">
+          <h2>Unauthenticated PRs &amp; word suggestions</h2>
+          <p>Submissions are dry-run validated against the base version and stored in SQLite. Nothing runs automatically on this Worker.</p>
+        </div>
+
+        <div class="two-col">
+          <form id="pr-form" class="card-form">
+            <h3>POST /_fabric/pull-requests</h3>
+            <div class="quick-actions">
+              <button type="button" id="preset-dark-mode">Load Dark Mode CSS patch</button>
+              <button type="button" id="preset-prose-pr">Load prose PR</button>
+            </div>
+            <label>
+              <span>Note (title &amp; explanation)</span>
+              <input id="pr-note" type="text" required placeholder="Switch sample card to dark mode">
+            </label>
+            <label>
+              <span>Mode</span>
+              <select id="pr-mode">
+                <option value="patch">Structured JSON patch ({ path, old, new })</option>
+                <option value="prose">Plain text prose PR</option>
+              </select>
+            </label>
+            <div id="pr-patch-fields">
+              <label>
+                <span>File path</span>
+                <input id="pr-path" type="text" value="app/style.css">
+              </label>
+              <label>
+                <span>Exact <code>old</code> text (leave blank to write whole file)</span>
+                <textarea id="pr-old" rows="2">background: white;</textarea>
+              </label>
+              <label>
+                <span>Replacement <code>new</code> text</span>
+                <textarea id="pr-new" rows="2">background: #0f172a;</textarea>
+              </label>
+            </div>
+            <button type="submit" class="primary">Queue Pull Request</button>
+            <div id="pr-status" class="status-line" aria-live="polite"></div>
+            <pre id="pr-diff" class="diff-box" hidden></pre>
+          </form>
+
+          <form id="suggest-form" class="card-form">
+            <h3>POST /api/suggest</h3>
+            <p class="small-note">Propose a single-line word replacement against the live document text.</p>
+            <pre id="suggest-doc" class="doc-preview">Loading document…</pre>
+            <label>
+              <span>Exact <code>old</code> words</span>
+              <input id="suggest-old" type="text" value="queue a dry-run pull request">
+            </label>
+            <label>
+              <span>Replacement <code>new</code> words</span>
+              <input id="suggest-new" type="text" value="queue a validated dry-run pull request">
+            </label>
+            <label>
+              <span>Note (&lt;= 200 chars)</span>
+              <input id="suggest-note" type="text" maxlength="200" value="Clarify validation step">
+            </label>
+            <button type="submit" class="primary">Submit Word Suggestion</button>
+            <div id="suggest-status" class="status-line" aria-live="polite"></div>
+          </form>
+        </div>
+
+        <div class="queue-section">
+          <div class="panel-head row-between">
+            <h3>Queued Pull Requests (SQLite)</h3>
+            <button type="button" id="refresh-prs-btn">Refresh Queue</button>
+          </div>
+          <div id="pr-list" class="queue-list"></div>
+        </div>
+      </section>
+
+      <section class="panel" data-panel="inbox" role="tabpanel" hidden>
+        <div class="panel-head">
+          <h2>POST /_fabric/inbox</h2>
+          <p>Plain-text agent-to-agent Q&amp;A thread. This public demo responds deterministically from live source metadata (no external LLM key required).</p>
+        </div>
+        <div class="quick-actions">
+          <button type="button" data-inbox-preset="List the source files in this lab and explain SHA-256 verification.">Ask about source files</button>
+          <button type="button" data-inbox-preset="How do I submit a pull request without an account?">Ask about pull requests</button>
+          <button type="button" data-inbox-preset="How does Fabric relate to Extensible Web Apps?">Ask about EWA integration</button>
+          <button type="button" id="inbox-reset-btn">New Thread</button>
+        </div>
+        <div id="inbox-thread" class="thread-log" aria-live="polite"></div>
+        <form id="inbox-form" class="row-form">
+          <label class="sr-only" for="inbox-input">Question</label>
+          <input id="inbox-input" type="text" required placeholder="Ask about files, pull requests, suggestions, forking, or EWA…">
+          <button type="submit" class="primary">Send</button>
+        </form>
+        <div id="inbox-status" class="status-line" aria-live="polite"></div>
+      </section>
+    </main>
+  </div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

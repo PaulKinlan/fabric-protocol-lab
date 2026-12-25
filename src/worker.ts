@@ -17,6 +17,10 @@ const BASE_SECURITY_HEADERS: Record<string, string> = {
   "Referrer-Policy": "strict-origin-when-cross-origin",
 };
 
+const PUBLIC_CORS: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+};
+
 const HTML_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self' https://aifoc.us http://localhost:* http://127.0.0.1:*";
 
@@ -120,6 +124,10 @@ curl -sS ${origin}/_fabric/source/live/app/style.css | sha256sum</code></pre>
       <h2>4. Compare with stevekrouse.com/fabric</h2>
       <p>Steve Krouse's site serves a self-hosted <code>Boot</code> Worker that clones apps via <code>vendor/fabric/host.js</code> and Dynamic Workers. See <a href="https://stevekrouse.com/_fabric/fork" target="_blank" rel="noopener">stevekrouse.com/_fabric/fork ↗</a> for the full Boot runtime setup.</p>
     </section>
+    <section class="panel">
+      <h2>5. Service Worker note</h2>
+      <p>If your app registers a scope-<code>/</code> Service Worker for offline caching or client-side routing, bypass <code>/_fabric</code> and <code>/_fabric/*</code> in its <code>fetch</code> handler so navigations reach the Worker.</p>
+    </section>
   </main>
 </body>
 </html>`;
@@ -221,6 +229,7 @@ async function runLiveProbe(targetUrl: string, selfOrigin: string): Promise<{ ok
     } catch {
       parsedOk = false;
     }
+    const corsReadOnly = jsonRes.headers.get("access-control-allow-origin") === "*";
     steps.push({
       name: "3. GET /_fabric (application/json)",
       url: jsonRes.finalUrl,
@@ -228,11 +237,13 @@ async function runLiveProbe(targetUrl: string, selfOrigin: string): Promise<{ ok
       ok: jsonRes.status === 200 && parsedOk,
       elapsedMs: jsonRes.elapsedMs,
       detail: parsedOk
-        ? `Version ${String(manifestJson?.version ?? "?")} · advertised keys: ${Object.keys(manifestJson ?? {}).join(", ")}`
+        ? `Version ${String(manifestJson?.version ?? "?")} · app: ${String(manifestJson?.app ?? "(unset)")} · CORS *: ${corsReadOnly} · advertised keys: ${Object.keys(manifestJson ?? {}).join(", ")}`
         : "Response was not valid JSON.",
-      data: manifestJson,
+      data: { ...(manifestJson ?? {}), corsReadOnly },
     });
     if (manifestJson) {
+      summary.app = manifestJson.app ?? null;
+      summary.corsReadOnly = corsReadOnly;
       summary.version = manifestJson.version ?? null;
       summary.advertisedEndpoints = Object.keys(manifestJson).filter((k) => k !== "help" && k !== "version");
     }
@@ -413,6 +424,7 @@ export default {
       if (wantsJson) {
         return jsonResponse(
           {
+            app: `${origin}/`,
             version: String(live.id),
             source: `/_fabric/source/${live.id}`,
             data: `/_fabric/data/${live.id}`,
@@ -423,10 +435,10 @@ export default {
             help,
           },
           200,
-          { Vary: "Accept" },
+          { Vary: "Accept", ...PUBLIC_CORS },
         );
       }
-      return textResponse(help, 200, { Vary: "Accept" });
+      return textResponse(help, 200, { Vary: "Accept", ...PUBLIC_CORS });
     }
 
     // Version history
@@ -460,7 +472,7 @@ export default {
       if (!sourceMatch[2]) {
         const manifest = await store.getSourceManifest(versionArg);
         if (!manifest) return jsonResponse({ error: "Version not found." }, 404);
-        return jsonResponse(manifest.files);
+        return jsonResponse(manifest.files, 200, PUBLIC_CORS);
       }
 
       let decodedPath: string;
@@ -482,6 +494,7 @@ export default {
           "X-Fabric-Version": String(file.version),
           "Cache-Control": versionArg === "live" ? "no-cache" : "public, max-age=31536000, immutable",
           ...BASE_SECURITY_HEADERS,
+          ...PUBLIC_CORS,
         },
       });
     }
@@ -496,7 +509,7 @@ export default {
       }
       const exported = await store.getPublicData(versionArg);
       if (!exported) return jsonResponse({ error: "Version not found." }, 404);
-      return jsonResponse(exported);
+      return jsonResponse(exported, 200, PUBLIC_CORS);
     }
 
     // Pull requests: list & submit
@@ -548,10 +561,13 @@ export default {
           base: number;
           previewDiff: string | null;
         };
+        const statusToken = "statusToken" in res ? String(res.statusToken) : "";
+        const statusUrl = `${origin}/_fabric/pull-requests/${record.id}/status?token=${encodeURIComponent(statusToken)}`;
         return jsonResponse(
           {
             id: record.id,
-            status: record.status,
+            status: "open",
+            statusUrl,
             kind: record.kind,
             base: record.base,
             previewDiff: record.previewDiff,
@@ -562,46 +578,55 @@ export default {
       }
     }
 
+    const prStatusMatch = pathname.match(/^\/_fabric\/pull-requests\/(\d+)\/status$/);
+    if (prStatusMatch && method === "GET") {
+      const token = url.searchParams.get("token") ?? "";
+      const res = await store.getPullRequestStatus(Number(prStatusMatch[1]), token);
+      if (!res.ok) return jsonResponse({ error: res.error }, res.status);
+      return jsonResponse({ id: res.id, status: res.status, version: res.version }, 200, PUBLIC_CORS);
+    }
+
     // Agent inbox: new thread or existing thread
     if (pathname === "/_fabric/inbox" && method === "POST") {
       const { bytes, truncated } = await readBodyWithCap(request.body, MAX_INBOX_BYTES);
-      if (truncated) return textResponse("Question exceeds 20 KB limit.", 413);
+      if (truncated) return jsonResponse({ error: "Question exceeds 20 KB limit." }, 413);
       const body = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
       const res = await store.postInboxMessage({ body, senderKey: senderPrefix(request) });
       if (!res.ok || !("conversation" in res)) {
-        return textResponse("error" in res ? res.error : "Rejected", "status" in res ? res.status : 400);
+        return jsonResponse({ error: "error" in res ? res.error : "Rejected" }, "status" in res ? res.status : 400);
       }
       const threadUrl = `${origin}/_fabric/inbox/${res.conversation}`;
       return textResponse(
         `${res.reply}\n\n---\nThread: ${threadUrl}`,
         200,
-        { "X-Fabric-Conversation": res.conversation },
+        { "Location": threadUrl, "X-Fabric-Conversation": res.conversation },
       );
     }
 
     const inboxThreadMatch = pathname.match(/^\/_fabric\/inbox\/([a-f0-9]{16,64})$/);
     if (inboxThreadMatch) {
       const conversation = inboxThreadMatch[1];
+      const threadUrl = `${origin}/_fabric/inbox/${conversation}`;
       if (method === "GET") {
         const messages = await store.getInboxThread(conversation);
         if (!messages) return jsonResponse({ error: "No such conversation." }, 404);
         if (/\bjson\b/i.test(request.headers.get("accept") ?? "")) {
-          return jsonResponse({ conversation, messages });
+          return jsonResponse({ conversation, messages }, 200, { "Location": threadUrl });
         }
         const formatted = messages
           .map((m) => `[${m.author}] ${new Date(m.at).toISOString()}\n${m.body}`)
           .join("\n\n---\n\n");
-        return textResponse(formatted, 200, { "X-Fabric-Conversation": conversation });
+        return textResponse(formatted, 200, { "Location": threadUrl, "X-Fabric-Conversation": conversation });
       }
       if (method === "POST") {
         const { bytes, truncated } = await readBodyWithCap(request.body, MAX_INBOX_BYTES);
-        if (truncated) return textResponse("Question exceeds 20 KB limit.", 413);
+        if (truncated) return jsonResponse({ error: "Question exceeds 20 KB limit." }, 413);
         const body = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
         const res = await store.postInboxMessage({ conversation, body, senderKey: senderPrefix(request) });
         if (!res.ok || !("reply" in res)) {
-          return textResponse("error" in res ? res.error : "Rejected", "status" in res ? res.status : 400);
+          return jsonResponse({ error: "error" in res ? res.error : "Rejected" }, "status" in res ? res.status : 400);
         }
-        return textResponse(res.reply, 200, { "X-Fabric-Conversation": conversation });
+        return textResponse(res.reply, 200, { "Location": threadUrl, "X-Fabric-Conversation": conversation });
       }
     }
 

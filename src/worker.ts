@@ -7,6 +7,7 @@ export { FabricLabStore };
 export interface Env {
   FABRIC_STORE: DurableObjectNamespace<FabricLabStore>;
   ASSETS: Fetcher;
+  AI?: Ai;
 }
 
 const MAX_PR_BYTES = 256 * 1024;
@@ -22,7 +23,7 @@ const PUBLIC_CORS: Record<string, string> = {
 };
 
 const HTML_CSP =
-  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self' https://aifoc.us http://localhost:* http://127.0.0.1:*";
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https:; object-src 'none'; base-uri 'self'; frame-ancestors 'self' https://aifoc.us http://localhost:* http://127.0.0.1:*";
 
 function senderPrefix(request: Request): string {
   const ip = request.headers.get("cf-connecting-ip") ?? "local";
@@ -143,7 +144,7 @@ interface ProbeStep {
   data?: unknown;
 }
 
-async function runLiveProbe(targetUrl: string, selfOrigin: string): Promise<{ ok: boolean; target: string; steps: ProbeStep[]; summary: Record<string, unknown> }> {
+async function runLiveProbe(targetUrl: string, selfOrigin: string, env: Env): Promise<{ ok: boolean; target: string; steps: ProbeStep[]; summary: Record<string, unknown> }> {
   const steps: ProbeStep[] = [];
   const summary: Record<string, unknown> = { targetUrl };
   const isSelf = (() => {
@@ -154,10 +155,35 @@ async function runLiveProbe(targetUrl: string, selfOrigin: string): Promise<{ ok
     }
   })();
 
+  const fetchText = async (
+    url: string,
+    opts: { accept: string; maxBytes: number },
+  ) => {
+    const parsed = new URL(url);
+    if (parsed.origin === selfOrigin) {
+      const started = Date.now();
+      const res = await handleRequest(
+        new Request(url, { method: "GET", headers: { Accept: opts.accept } }),
+        env,
+      );
+      const { bytes, truncated } = await readBodyWithCap(res.body, opts.maxBytes);
+      return {
+        finalUrl: url,
+        status: res.status,
+        headers: res.headers,
+        bodyText: new TextDecoder("utf-8", { fatal: false }).decode(bytes),
+        byteLength: bytes.byteLength,
+        truncated,
+        elapsedMs: Date.now() - started,
+      };
+    }
+    return safeFetchText(url, opts);
+  };
+
   // Step 1: Fetch target HTML page & inspect discovery headers / tags
   let pageResult;
   try {
-    pageResult = await safeFetchText(targetUrl, { accept: "text/html,*/*;q=0.8", maxBytes: 256 * 1024 });
+    pageResult = await fetchText(targetUrl, { accept: "text/html,*/*;q=0.8", maxBytes: 256 * 1024 });
   } catch (err) {
     const code = err instanceof ProbeSecurityError ? err.code : "FETCH_ERROR";
     const msg = err instanceof Error ? err.message : String(err);
@@ -190,7 +216,7 @@ async function runLiveProbe(targetUrl: string, selfOrigin: string): Promise<{ ok
   // Step 2a: Fetch /_fabric as text/plain
   let textManifest;
   try {
-    textManifest = await safeFetchText(discovery.resolvedFabricUrl, { accept: "text/plain", maxBytes: 64 * 1024 });
+    textManifest = await fetchText(discovery.resolvedFabricUrl, { accept: "text/plain", maxBytes: 64 * 1024 });
     steps.push({
       name: "2. GET /_fabric (text/plain)",
       url: textManifest.finalUrl,
@@ -218,7 +244,7 @@ async function runLiveProbe(targetUrl: string, selfOrigin: string): Promise<{ ok
   // Step 2b: Fetch /_fabric as application/json
   let manifestJson: Record<string, unknown> | null = null;
   try {
-    const jsonRes = await safeFetchText(discovery.resolvedFabricUrl, { accept: "application/json", maxBytes: 64 * 1024 });
+    const jsonRes = await fetchText(discovery.resolvedFabricUrl, { accept: "application/json", maxBytes: 64 * 1024 });
     let parsedOk = false;
     try {
       const parsed = JSON.parse(jsonRes.bodyText);
@@ -262,7 +288,7 @@ async function runLiveProbe(targetUrl: string, selfOrigin: string): Promise<{ ok
   if (sourcePath) {
     const sourceUrl = new URL(sourcePath, discovery.resolvedFabricUrl).href;
     try {
-      const srcRes = await safeFetchText(sourceUrl, { accept: "application/json", maxBytes: 512 * 1024 });
+      const srcRes = await fetchText(sourceUrl, { accept: "application/json", maxBytes: 512 * 1024 });
       const fileMap = JSON.parse(srcRes.bodyText) as Record<string, unknown>;
       const entries = Object.entries(fileMap);
       const validHashes = entries.every(([, h]) => isValidSha256Hex(h));
@@ -283,7 +309,7 @@ async function runLiveProbe(targetUrl: string, selfOrigin: string): Promise<{ ok
         const [samplePath, expectedHash] = sampleEntry;
         const encodedPath = samplePath.split("/").map(encodeURIComponent).join("/");
         const sampleUrl = `${sourceUrl.replace(/\/$/, "")}/${encodedPath}`;
-        const fileRes = await safeFetchText(sampleUrl, { accept: "text/plain,*/*", maxBytes: 256 * 1024 });
+        const fileRes = await fetchText(sampleUrl, { accept: "text/plain,*/*", maxBytes: 256 * 1024 });
         const actualHash = await sha256Hex(fileRes.bodyText);
         verifiedSample = {
           path: samplePath,
@@ -322,7 +348,7 @@ async function runLiveProbe(targetUrl: string, selfOrigin: string): Promise<{ ok
   // Step 5: Inspect optional suggest endpoint
   if (discovery.resolvedSuggestUrl) {
     try {
-      const sugRes = await safeFetchText(discovery.resolvedSuggestUrl, { accept: "application/json", maxBytes: 128 * 1024 });
+      const sugRes = await fetchText(discovery.resolvedSuggestUrl, { accept: "application/json", maxBytes: 128 * 1024 });
       let sugSummary = `${sugRes.byteLength} bytes`;
       let sugPreview: unknown = null;
       try {
@@ -361,7 +387,7 @@ async function runLiveProbe(targetUrl: string, selfOrigin: string): Promise<{ ok
   if (dataPath && isSelf) {
     const dataUrl = new URL(dataPath, discovery.resolvedFabricUrl).href;
     try {
-      const dataRes = await safeFetchText(dataUrl, { accept: "application/json", maxBytes: 128 * 1024 });
+      const dataRes = await fetchText(dataUrl, { accept: "application/json", maxBytes: 128 * 1024 });
       steps.push({
         name: "6. Public data export",
         url: dataRes.finalUrl,
@@ -394,8 +420,7 @@ async function runLiveProbe(targetUrl: string, selfOrigin: string): Promise<{ ok
   return { ok: allOk, target: targetUrl, steps, summary };
 }
 
-export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+async function handleRequest(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const { pathname, origin } = url;
     const method = request.method.toUpperCase();
@@ -685,7 +710,7 @@ export default {
           400,
         );
       }
-      const result = await runLiveProbe(targetUrl, origin);
+      const result = await runLiveProbe(targetUrl, origin, env);
       return jsonResponse(result, 200);
     }
 
@@ -694,5 +719,10 @@ export default {
     }
 
     return env.ASSETS.fetch(request);
+}
+
+export default {
+  fetch(request: Request, env: Env): Promise<Response> {
+    return handleRequest(request, env);
   },
 };

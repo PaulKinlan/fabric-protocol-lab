@@ -2,7 +2,9 @@
 // Everything listed here is served openly via /_fabric/source/live/<path> and
 // included in the SHA-256 content-addressed manifest at /_fabric/source/1.
 
-export const SEED_VERSION_NOTE = "Initial public Fabric protocol reference sandbox (v1)";
+import { SELF_SOURCE_FILES } from "./self-source.ts";
+
+export const SEED_VERSION_NOTE = "Live fabric-protocol-lab source tree + Fabric protocol samples";
 
 export const SEED_DOCUMENT_TEXT = [
   "Fabric Protocol Lab",
@@ -12,7 +14,7 @@ export const SEED_DOCUMENT_TEXT = [
   "Together with Extensible Web Apps (extensibleweb.app), Fabric forms a two-layer malleable web model: client-side capability-gated Web Worker plugins for live customization without a fork, plus server-side HTTP federation for source inspection, cross-host forks, and pull requests.",
 ].join("\n");
 
-export const SEED_FILES: Record<string, string> = {
+const SAMPLE_FILES: Record<string, string> = {
   "README.md": `# Fabric Protocol Lab
 
 Public Cloudflare Worker reference implementation of the Fabric protocol documented at https://stevekrouse.com/fabric.
@@ -133,4 +135,9 @@ export function createFabricManifest(origin, version, appPath = "/") {
   };
 }
 `,
+};
+
+export const SEED_FILES: Record<string, string> = {
+  ...SAMPLE_FILES,
+  ...SELF_SOURCE_FILES,
 };

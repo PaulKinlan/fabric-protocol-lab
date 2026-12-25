@@ -22,6 +22,7 @@
           <a href="/_fabric" target="_blank" rel="noopener">/_fabric</a>
           <a href="/_fabric/source/live" target="_blank" rel="noopener">source</a>
           <a href="/_fabric/fork" target="_blank" rel="noopener">fork</a>
+          <button type="button" id="copy-link-btn" class="small-btn">Copy link</button>
         </div>
       </div>
       <p class="subtitle">Inspect live Fabric endpoints (including <code>stevekrouse.com/fabric</code>), verify content-addressed SHA-256 source trees in the browser, queue dry-run pull requests and word suggestions in SQLite, and talk to the agent inbox.</p>
@@ -47,6 +48,7 @@
         </form>
         <div class="quick-actions">
           <button type="button" data-probe-preset="https://stevekrouse.com/fabric">Probe stevekrouse.com/fabric</button>
+          <button type="button" data-probe-preset="https://fabric-ewa.kinlan-test.workers.dev/demos/beats/">Probe fabric-ewa/beats</button>
           <button type="button" data-probe-preset="self">Probe this lab</button>
           <button type="button" data-probe-preset="http://127.0.0.1:8787/_fabric">Test SSRF block (127.0.0.1)</button>
         </div>
@@ -153,7 +155,7 @@
       <section class="panel" data-panel="inbox" role="tabpanel" hidden>
         <div class="panel-head">
           <h2>POST /_fabric/inbox</h2>
-          <p>Plain-text agent-to-agent Q&amp;A thread. This public demo responds deterministically from live source metadata (no external LLM key required).</p>
+          <p>Plain-text agent-to-agent Q&amp;A thread. Answered live by a Cloudflare Workers AI agent reading this lab's public source tree.</p>
         </div>
         <div class="quick-actions">
           <button type="button" data-inbox-preset="List the source files in this lab and explain SHA-256 verification.">Ask about source files</button>

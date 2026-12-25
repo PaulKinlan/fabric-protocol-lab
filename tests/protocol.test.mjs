@@ -8,6 +8,9 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..");
 
 import { assertSafePublicHttpsUrl, ProbeSecurityError } from "../src/ssrf.ts";
+import { buildLabUiUrl, parseLabUiState } from "../public/ui-state.js";
+import { extractAiText, generateInboxReply, INBOX_AI_MODELS, selectSourceContext } from "../src/inbox-agent.ts";
+import { SEED_FILES } from "../src/seed.ts";
 import { applyChangesDryRun, discoverFabricEndpoints, sanitizeRepoPath, sha256Hex } from "../src/protocol.ts";
 
 test("SSRF guard allows public HTTPS URLs and blocks unsafe targets", () => {
@@ -106,7 +109,89 @@ test("sha256Hex returns 64-character lowercase hex digest", async () => {
   assert.equal(hash, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
 });
 
-test("public/app.js uses zero HTML injection sinks", () => {
-  const appJs = fs.readFileSync(path.join(root, "public/app.js"), "utf8");
-  assert.equal(/\b(innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/.test(appJs), false);
+test("public/app.js and public/ui-state.js use zero HTML injection sinks", () => {
+  for (const rel of ["public/app.js", "public/ui-state.js"]) {
+    const src = fs.readFileSync(path.join(root, rel), "utf8");
+    assert.equal(/\b(innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/.test(src), false, `Unsafe sink in ${rel}`);
+  }
+});
+
+test("ui-state parses and serializes deep links for tabs, probe target, file, and thread", () => {
+  assert.deepEqual(parseLabUiState(""), { embed: false, tab: "probe", target: null, file: null, thread: null });
+  assert.equal(buildLabUiUrl({ tab: "probe" }), "/");
+
+  const probe = parseLabUiState("?tab=probe&target=https%3A%2F%2Fstevekrouse.com%2Ffabric");
+  assert.equal(probe.tab, "probe");
+  assert.equal(probe.target, "https://stevekrouse.com/fabric");
+  assert.equal(buildLabUiUrl(probe), "/?tab=probe&target=https%3A%2F%2Fstevekrouse.com%2Ffabric");
+
+  const src = parseLabUiState("?tab=source&file=src%2Fworker.ts&embed=1");
+  assert.deepEqual(src, { embed: true, tab: "source", target: null, file: "src/worker.ts", thread: null });
+  assert.equal(buildLabUiUrl(src), "/?embed=1&tab=source&file=src%2Fworker.ts");
+
+  const inbox = parseLabUiState("?tab=inbox&thread=abcdef0123456789abcdef0123456789");
+  assert.equal(inbox.thread, "abcdef0123456789abcdef0123456789");
+  assert.equal(buildLabUiUrl(inbox), "/?tab=inbox&thread=abcdef0123456789abcdef0123456789");
+
+  assert.equal(parseLabUiState("?tab=bogus").tab, "probe");
+  assert.equal(parseLabUiState("?tab=inbox&thread=bad").thread, null);
+});
+
+test("SEED_FILES includes real fabric-protocol-lab source files alongside samples", () => {
+  for (const required of ["src/worker.ts", "src/inbox-agent.ts", "public/app.js", "public/ui-state.js", "app/style.css"]) {
+    assert.ok(typeof SEED_FILES[required] === "string" && SEED_FILES[required].length > 0, `Missing ${required}`);
+  }
+});
+
+test("inbox agent extracts AI responses, prioritizes mentioned files, and handles model fallback", async () => {
+  assert.equal(extractAiText({ response: "  hello world  " }), "hello world");
+  assert.equal(extractAiText({ choices: [{ message: { content: "openai shape" } }] }), "openai shape");
+  assert.equal(extractAiText({ response: "   " }), null);
+
+  const ctx = selectSourceContext(
+    {
+      "z-other.js": "export const other = 1;",
+      "ewa-bridge/fabric-adapter.js": "export function exposeFabric() { return 'rel=fabric'; }",
+      "README.md": "# Fabric Lab",
+    },
+    "How does ewa-bridge/fabric-adapter.js work?",
+  );
+  assert.ok(ctx.indexOf("### ewa-bridge/fabric-adapter.js") < ctx.indexOf("### README.md"));
+
+  const calls = [];
+  const fakeAi = {
+    async run(model, inputs) {
+      calls.push({ model, inputs });
+      if (model === INBOX_AI_MODELS[0]) throw new Error("primary unavailable");
+      return { response: "Grounded answer from fallback model." };
+    },
+  };
+  const res = await generateInboxReply({
+    ai: fakeAi,
+    appName: "fabric-protocol-lab",
+    fabricPrefix: "/_fabric",
+    version: 3,
+    files: { "ewa-bridge/fabric-adapter.js": "rel=fabric" },
+    history: [{ author: "them", body: "Earlier question" }, { author: "agent", body: "Earlier answer" }],
+    question: "Tell me about ewa-bridge/fabric-adapter.js",
+    fallbackReply: "deterministic fallback",
+  });
+  assert.equal(res.reply, "Grounded answer from fallback model.");
+  assert.equal(res.model, INBOX_AI_MODELS[1]);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].inputs.messages.length, 4);
+
+  const downAi = { async run() { throw new Error("all down"); } };
+  const fb = await generateInboxReply({
+    ai: downAi,
+    appName: "fabric-protocol-lab",
+    fabricPrefix: "/_fabric",
+    version: 3,
+    files: {},
+    history: [],
+    question: "Hi",
+    fallbackReply: "deterministic fallback",
+  });
+  assert.equal(fb.reply, "deterministic fallback");
+  assert.equal(fb.model, null);
 });

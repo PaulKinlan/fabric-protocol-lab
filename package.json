@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "sync:self": "node scripts/sync-self-source.mjs",
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "types": "wrangler types",

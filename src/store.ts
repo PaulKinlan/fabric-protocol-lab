@@ -1,6 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
+import { generateInboxReply } from "./inbox-agent.ts";
 import { applyChangesDryRun, sha256Hex } from "./protocol.ts";
 import { SEED_DOCUMENT_TEXT, SEED_FILES, SEED_VERSION_NOTE } from "./seed.ts";
+
+export interface StoreEnv {
+  AI?: Ai;
+}
 
 export interface VersionRecord {
   id: number;
@@ -53,7 +58,7 @@ function constantTimeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-export class FabricLabStore extends DurableObject {
+export class FabricLabStore extends DurableObject<StoreEnv> {
   private initialized = false;
 
   private sqlExec<T extends Record<string, SqlStorageValue>>(query: string, ...bindings: SqlStorageValue[]): T[] {
@@ -128,27 +133,54 @@ export class FabricLabStore extends DurableObject {
 
     const existing = this.sqlExec<{ id: number }>("SELECT id FROM versions LIMIT 1");
     if (existing.length === 0) {
-      const now = Date.now();
-      this.ctx.storage.sql.exec(
-        "INSERT INTO versions (id, note, author, at) VALUES (?, ?, ?, ?)",
-        1,
-        SEED_VERSION_NOTE,
-        "system",
-        now,
+      await this.writeVersion(1, SEED_FILES, SEED_VERSION_NOTE, "system");
+    } else {
+      const [latest] = this.sqlExec<{ id: number }>("SELECT id FROM versions ORDER BY id DESC LIMIT 1");
+      const currentRows = this.sqlExec<{ path: string; hash: string }>(
+        "SELECT path, hash FROM version_files WHERE version_id = ?",
+        latest.id,
       );
-      for (const [path, body] of Object.entries(SEED_FILES)) {
-        const hash = await sha256Hex(body);
-        this.ctx.storage.sql.exec("INSERT OR IGNORE INTO blobs (hash, body) VALUES (?, ?)", hash, body);
-        this.ctx.storage.sql.exec(
-          "INSERT INTO version_files (version_id, path, hash) VALUES (?, ?, ?)",
-          1,
-          path,
-          hash,
-        );
+      const currentMap = new Map(currentRows.map((r) => [r.path, r.hash]));
+      const seedEntries = Object.entries(SEED_FILES);
+      let differs = currentMap.size !== seedEntries.length;
+      const seedHashes = new Map<string, string>();
+      for (const [p, body] of seedEntries) {
+        const h = await sha256Hex(body);
+        seedHashes.set(p, h);
+        if (currentMap.get(p) !== h) differs = true;
+      }
+      if (differs) {
+        await this.writeVersion(latest.id + 1, SEED_FILES, "Synced live fabric-protocol-lab source tree", "system", seedHashes);
       }
     }
 
     this.initialized = true;
+  }
+
+  private async writeVersion(
+    id: number,
+    files: Record<string, string>,
+    note: string,
+    author: string,
+    precomputed?: Map<string, string>,
+  ): Promise<void> {
+    this.ctx.storage.sql.exec(
+      "INSERT INTO versions (id, note, author, at) VALUES (?, ?, ?, ?)",
+      id,
+      note,
+      author,
+      Date.now(),
+    );
+    for (const [filePath, body] of Object.entries(files)) {
+      const hash = precomputed?.get(filePath) ?? (await sha256Hex(body));
+      this.ctx.storage.sql.exec("INSERT OR IGNORE INTO blobs (hash, body) VALUES (?, ?)", hash, body);
+      this.ctx.storage.sql.exec(
+        "INSERT INTO version_files (version_id, path, hash) VALUES (?, ?, ?)",
+        id,
+        filePath,
+        hash,
+      );
+    }
   }
 
   async checkRateLimit(bucket: string, senderKey: string, maxPerWindow: number, windowMs: number, globalMax?: number): Promise<{ allowed: boolean; remaining: number }> {
@@ -530,6 +562,11 @@ export class FabricLabStore extends DurableObject {
     }
 
     const conversation = input.conversation ?? crypto.randomUUID().replace(/-/g, "");
+    const priorMessages = input.conversation ? (await this.getInboxThread(conversation)) ?? [] : [];
+    const live = await this.getLiveVersion();
+    const files = (await this.getBaseFileBodies(live.id)) ?? {};
+    const fallbackReply = await this.buildInboxReply(body);
+
     const now = Date.now();
     this.ctx.storage.sql.exec(
       "INSERT INTO inbox_messages (conversation, author, body, at) VALUES (?, 'them', ?, ?)",
@@ -538,7 +575,16 @@ export class FabricLabStore extends DurableObject {
       now,
     );
 
-    const reply = await this.buildInboxReply(body);
+    const { reply } = await generateInboxReply({
+      ai: this.env.AI,
+      appName: "fabric-protocol-lab",
+      fabricPrefix: "/_fabric",
+      version: live.id,
+      files,
+      history: priorMessages,
+      question: body,
+      fallbackReply,
+    });
     this.ctx.storage.sql.exec(
       "INSERT INTO inbox_messages (conversation, author, body, at) VALUES (?, 'agent', ?, ?)",
       conversation,

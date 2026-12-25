@@ -1,8 +1,41 @@
 // Every DOM node is built with createElement + textContent.
+import { buildLabUiUrl, parseLabUiState } from "./ui-state.js";
 
-const params = new URLSearchParams(window.location.search);
-if (params.get("embed") === "1") {
+const initialUi = parseLabUiState(window.location.search);
+const uiState = {
+  embed: initialUi.embed,
+  tab: initialUi.tab,
+  target: initialUi.target,
+  file: initialUi.file,
+  thread: initialUi.thread,
+};
+
+if (uiState.embed) {
   document.body.classList.add("is-embed");
+}
+
+function syncUrl({ replace = false } = {}) {
+  const next = buildLabUiUrl(uiState, window.location.pathname);
+  const current = `${window.location.pathname}${window.location.search}`;
+  if (next === current) return;
+  if (replace) history.replaceState(null, "", next);
+  else history.pushState(null, "", next);
+}
+
+const copyLinkBtn = document.getElementById("copy-link-btn");
+if (copyLinkBtn) {
+  copyLinkBtn.addEventListener("click", async () => {
+    syncUrl({ replace: true });
+    try {
+      await navigator.clipboard.writeText(window.location.href);
+      copyLinkBtn.textContent = "Copied!";
+    } catch {
+      copyLinkBtn.textContent = "Copy URL bar";
+    }
+    setTimeout(() => {
+      copyLinkBtn.textContent = "Copy link";
+    }, 1500);
+  });
 }
 
 function postEmbedHeight() {
@@ -52,24 +85,33 @@ async function sha256Hex(text) {
 const tabButtons = Array.from(document.querySelectorAll("[data-tab]"));
 const panels = Array.from(document.querySelectorAll("[data-panel]"));
 
-function activateTab(name) {
+function activateTab(name, { sync = true } = {}) {
+  const valid = ["probe", "source", "changes", "inbox"].includes(name) ? name : "probe";
+  uiState.tab = valid;
   for (const btn of tabButtons) {
-    btn.setAttribute("aria-selected", btn.dataset.tab === name ? "true" : "false");
+    btn.setAttribute("aria-selected", btn.dataset.tab === valid ? "true" : "false");
   }
   for (const panel of panels) {
-    panel.hidden = panel.dataset.panel !== name;
+    panel.hidden = panel.dataset.panel !== valid;
   }
-  if (name === "source" && !sourceState.loaded) loadSourceManifest();
-  if (name === "changes" && !changesState.loaded) {
+  if (valid === "source") {
+    if (!sourceState.loaded) loadSourceManifest(uiState.file);
+    else if (uiState.file && sourceState.files[uiState.file]) openSourceFile(uiState.file, { sync: false });
+  }
+  if (valid === "changes" && !changesState.loaded) {
     loadPullRequests();
     loadSuggestDoc();
     changesState.loaded = true;
   }
+  if (valid === "inbox" && uiState.thread && uiState.thread !== activeConversation) {
+    loadInboxThread(uiState.thread);
+  }
+  if (sync) syncUrl();
   postEmbedHeight();
 }
 
 for (const btn of tabButtons) {
-  btn.addEventListener("click", () => activateTab(btn.dataset.tab));
+  btn.addEventListener("click", () => activateTab(btn.dataset.tab, { sync: true }));
 }
 
 // 1. Live Protocol Probe
@@ -79,8 +121,64 @@ const probeSubmit = document.getElementById("probe-submit");
 const probeStatus = document.getElementById("probe-status");
 const probeResults = document.getElementById("probe-results");
 
-async function runProbe(url) {
+async function runBrowserCorsProbe(targetUrl) {
+  const steps = [];
+  const fabricGuess = new URL("_fabric", targetUrl.endsWith("/") ? targetUrl : `${targetUrl}/`).href;
+  const started = Date.now();
+  try {
+    const jsonRes = await fetch(fabricGuess, { headers: { Accept: "application/json" } });
+    const manifest = await jsonRes.json();
+    const corsOk = jsonRes.status === 200;
+    steps.push({
+      name: "1. Direct browser CORS GET /_fabric (JSON)",
+      url: fabricGuess,
+      status: jsonRes.status,
+      ok: corsOk,
+      elapsedMs: Date.now() - started,
+      detail: `Same-account workers.dev blocked server-side fetch (Cloudflare 1042), so the browser probed directly via CORS · app: ${String(manifest.app ?? "(unset)")} · version ${String(manifest.version ?? "?")}`,
+      data: manifest,
+    });
+    if (typeof manifest.source === "string") {
+      const srcUrl = new URL(manifest.source, fabricGuess).href;
+      const s0 = Date.now();
+      const srcRes = await fetch(srcUrl);
+      const fileMap = await srcRes.json();
+      const keys = Object.keys(fileMap);
+      let sampleNote = "";
+      if (keys.length > 0) {
+        const samplePath = keys.find((k) => k === "README.md") ?? keys[0];
+        const fileRes = await fetch(`${srcUrl.replace(/\/$/, "")}/${samplePath.split("/").map(encodeURIComponent).join("/")}`);
+        const body = await fileRes.text();
+        const actual = await sha256Hex(body);
+        sampleNote = ` · ${samplePath} SHA-256 match: ${actual === fileMap[samplePath]}`;
+      }
+      steps.push({
+        name: "2. Direct browser CORS source manifest & SHA-256 check",
+        url: srcUrl,
+        status: srcRes.status,
+        ok: srcRes.ok,
+        elapsedMs: Date.now() - s0,
+        detail: `${keys.length} files${sampleNote}`,
+        data: { fileCount: keys.length, sample: keys.slice(0, 12) },
+      });
+    }
+    return { ok: steps.every((s) => s.ok), target: targetUrl, steps, summary: { version: manifest.version, corsFallback: true } };
+  } catch (err) {
+    steps.push({
+      name: "1. Direct browser CORS GET /_fabric",
+      url: fabricGuess,
+      status: "CORS_ERROR",
+      ok: false,
+      detail: err instanceof Error ? err.message : String(err),
+    });
+    return { ok: false, target: targetUrl, steps, summary: {} };
+  }
+}
+
+async function runProbe(url, { sync = true } = {}) {
   const target = url === "self" ? `${window.location.origin}/` : url;
+  uiState.target = url === "self" ? null : target;
+  if (sync) syncUrl();
   probeUrlInput.value = target;
   probeSubmit.disabled = true;
   setStatus(probeStatus, `Probing ${target}…`);
@@ -92,7 +190,7 @@ async function runProbe(url) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ url: target }),
     });
-    const payload = await res.json();
+    let payload = await res.json();
     if (!res.ok) {
       setStatus(probeStatus, `Blocked / error (${res.status}): ${payload.error ?? "Request failed"}`, "err");
       probeResults.appendChild(
@@ -105,6 +203,13 @@ async function runProbe(url) {
         ]),
       );
       return;
+    }
+
+    const hit1042 = (payload.steps ?? []).some(
+      (s) => s.data && typeof s.data.preview === "string" && s.data.preview.includes("error code: 1042"),
+    );
+    if (hit1042) {
+      payload = await runBrowserCorsProbe(target);
     }
 
     const passed = (payload.steps ?? []).filter((s) => s.ok).length;
@@ -183,7 +288,7 @@ function renderFileList(activePath = null) {
   postEmbedHeight();
 }
 
-async function loadSourceManifest() {
+async function loadSourceManifest(preferredFile = null) {
   setStatus(verifyStatusEl, "Fetching /_fabric and /_fabric/source/live…");
   try {
     const [metaRes, filesRes] = await Promise.all([
@@ -198,16 +303,18 @@ async function loadSourceManifest() {
     sourceState.results = {};
     sourceMetaEl.textContent = `version ${meta.version} · ${Object.keys(files).length} files`;
     setStatus(verifyStatusEl, "Manifest loaded. Click any file or verify all SHA-256 hashes in your browser.");
-    const first = Object.keys(files)[0];
-    renderFileList(first ?? null);
-    if (first) await openSourceFile(first);
+    const target = preferredFile && Object.hasOwn(files, preferredFile) ? preferredFile : Object.keys(files)[0];
+    renderFileList(target ?? null);
+    if (target) await openSourceFile(target, { sync: false });
   } catch (err) {
     setStatus(verifyStatusEl, `Failed to load source manifest: ${err instanceof Error ? err.message : String(err)}`, "err");
   }
 }
 
-async function openSourceFile(path) {
+async function openSourceFile(path, { sync = true } = {}) {
   const expected = sourceState.files[path];
+  uiState.file = path;
+  if (sync) syncUrl();
   viewerPathEl.textContent = path;
   viewerHashEl.textContent = expected ?? "";
   viewerBodyEl.textContent = "Loading…";
@@ -406,6 +513,27 @@ function appendInboxMessage(role, text) {
   postEmbedHeight();
 }
 
+async function loadInboxThread(convId) {
+  clearNode(inboxThread);
+  activeConversation = convId;
+  setStatus(inboxStatus, `Loading thread /_fabric/inbox/${convId}…`);
+  try {
+    const res = await fetch(`/_fabric/inbox/${convId}`, { headers: { Accept: "application/json" } });
+    if (!res.ok) {
+      activeConversation = null;
+      setStatus(inboxStatus, `Could not load thread (${res.status}).`, "err");
+      return;
+    }
+    const data = await res.json();
+    for (const m of data.messages || []) {
+      appendInboxMessage(m.author === "them" ? "them" : "agent", String(m.body || ""));
+    }
+    setStatus(inboxStatus, `Active thread: /_fabric/inbox/${convId}`, "ok");
+  } catch (err) {
+    setStatus(inboxStatus, `Failed to load thread: ${err instanceof Error ? err.message : String(err)}`, "err");
+  }
+}
+
 async function sendInboxQuestion(question) {
   if (!question) return;
   appendInboxMessage("them", question);
@@ -420,7 +548,11 @@ async function sendInboxQuestion(question) {
     });
     const reply = await res.text();
     const conv = res.headers.get("X-Fabric-Conversation");
-    if (conv) activeConversation = conv;
+    if (conv) {
+      activeConversation = conv;
+      uiState.thread = conv;
+      syncUrl({ replace: true });
+    }
     if (!res.ok) {
       setStatus(inboxStatus, `HTTP ${res.status}: ${reply.trim()}`, "err");
       return;
@@ -443,10 +575,26 @@ for (const btn of document.querySelectorAll("[data-inbox-preset]")) {
 
 document.getElementById("inbox-reset-btn").addEventListener("click", () => {
   activeConversation = null;
+  uiState.thread = null;
   clearNode(inboxThread);
+  syncUrl();
   setStatus(inboxStatus, "Started a fresh conversation thread.");
   postEmbedHeight();
 });
 
-// Initial live probe on load
-runProbe("self");
+function applyStateFromUrl() {
+  const parsed = parseLabUiState(window.location.search);
+  uiState.embed = parsed.embed;
+  uiState.tab = parsed.tab;
+  uiState.target = parsed.target;
+  uiState.file = parsed.file;
+  uiState.thread = parsed.thread;
+  document.body.classList.toggle("is-embed", parsed.embed);
+  activateTab(parsed.tab, { sync: false });
+  if (parsed.tab === "probe") {
+    runProbe(parsed.target || "self", { sync: false });
+  }
+}
+
+window.addEventListener("popstate", applyStateFromUrl);
+applyStateFromUrl();

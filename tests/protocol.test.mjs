@@ -10,7 +10,8 @@ const root = path.resolve(here, "..");
 import { assertSafePublicHttpsUrl, ProbeSecurityError } from "../src/ssrf.ts";
 import { buildLabUiUrl, parseLabUiState } from "../public/ui-state.js";
 import { extractAiText, generateInboxReply, INBOX_AI_MODELS, selectSourceContext } from "../src/inbox-agent.ts";
-import { checkOwner, escapeHtml, handleAdmin } from "../src/admin.ts";
+import { identify, resetAccessCache } from "../src/access.ts";
+import { escapeHtml, handleAdmin } from "../src/admin.ts";
 import { SEED_FILES } from "../src/seed.ts";
 import { applyChangesDryRun, discoverFabricEndpoints, sanitizeRepoPath, sha256Hex } from "../src/protocol.ts";
 
@@ -212,31 +213,117 @@ test("preview diff shows only the lines that changed when a line is added", () =
   assert.match(wide.diff, /\(32 more changed lines not shown\)/);
 });
 
-const OWNER_TOKEN = "a-long-enough-test-token";
-const basic = (password) => ({ authorization: `Basic ${btoa(`paul:${password}`)}` });
+const ACCESS = { ACCESS_TEAM_DOMAIN: "team.example", ACCESS_AUD: "lab-aud" };
+const RS256 = { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]) };
+const accessKeys = await crypto.subtle.generateKey(RS256, true, ["sign", "verify"]);
+const accessJwk = { ...(await crypto.subtle.exportKey("jwk", accessKeys.publicKey)), kid: "k1" };
+const accessFetch = async (url) => {
+  assert.equal(url, "https://team.example/cdn-cgi/access/certs");
+  return Response.json({ keys: [accessJwk] });
+};
+const base64url = (data) => Buffer.from(data).toString("base64url");
+async function accessToken(claims, header = {}, key = accessKeys.privateKey) {
+  const body = { aud: ["lab-aud"], iss: "https://team.example", exp: Date.now() / 1000 + 60, ...claims };
+  const signed = `${base64url(JSON.stringify({ alg: "RS256", kid: "k1", ...header }))}.${base64url(JSON.stringify(body))}`;
+  return `${signed}.${base64url(await crypto.subtle.sign(RS256.name, key, Buffer.from(signed)))}`;
+}
+const as = (token) => ({ "cf-access-jwt-assertion": token });
+const OWNER = as(await accessToken({ email: "owner@example.com" }));
+const AGENT = as(await accessToken({ common_name: "abc.access", sub: "" }));
 const adminRequest = (init, suffix = "") => new Request(`https://lab.example/_fabric/admin${suffix}`, init);
+const admin = (init, suffix, store, config = ACCESS) => handleAdmin(adminRequest(init, suffix), config, store, accessFetch);
+const untouched = new Proxy({}, { get: (_, name) => () => assert.fail(`${String(name)} was called`) });
+const mcp = async (headers, method, params, store, extra = {}) => {
+  const res = await admin(
+    { method: "POST", headers: { "content-type": "application/json", ...headers, ...extra }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) },
+    "/mcp",
+    store,
+  );
+  return { status: res.status, body: await res.json().catch(() => null) };
+};
 
-test("owner page is off without a long enough token, and asks for the right one", async () => {
-  const signedIn = adminRequest({ headers: basic(OWNER_TOKEN) });
-  assert.equal(await checkOwner(signedIn, undefined), "off");
-  assert.equal(await checkOwner(adminRequest({ headers: basic("short") }), "short"), "off");
-  assert.equal(await checkOwner(adminRequest({ headers: basic("") }), ""), "off");
-  assert.equal(await checkOwner(adminRequest(), OWNER_TOKEN), "ask");
-  assert.equal(await checkOwner(adminRequest({ headers: basic("wrong") }), OWNER_TOKEN), "ask");
-  assert.equal(await checkOwner(adminRequest({ headers: { authorization: "Basic %%%" } }), OWNER_TOKEN), "ask");
-  assert.equal(await checkOwner(signedIn, OWNER_TOKEN), "owner");
+test("Access tokens tell the owner from an agent, and invalid ones are refused", async () => {
+  const who = (token, config = ACCESS) => identify(adminRequest({ headers: token ? as(token) : {} }), config, accessFetch);
+  assert.deepEqual(await who(OWNER["cf-access-jwt-assertion"]), { role: "owner", name: "owner@example.com" });
+  assert.equal((await who(AGENT["cf-access-jwt-assertion"])).role, "owner-agent");
+  assert.equal(await who(OWNER["cf-access-jwt-assertion"], {}), null);
+
+  const email = "owner@example.com";
+  const stranger = await crypto.subtle.generateKey(RS256, true, ["sign", "verify"]);
+  const [head, , signature] = OWNER["cf-access-jwt-assertion"].split(".");
+  const refused = {
+    none: "",
+    garbage: "a.b.c",
+    "no identity": await accessToken({}),
+    "other application": await accessToken({ email, aud: ["other"] }),
+    "other team": await accessToken({ email, iss: "https://other.example" }),
+    expired: await accessToken({ email, exp: Date.now() / 1000 - 1 }),
+    "no expiry": await accessToken({ email, exp: undefined }),
+    "not valid yet": await accessToken({ email, nbf: Date.now() / 1000 + 600 }),
+    "other key": await accessToken({ email }, {}, stranger.privateKey),
+    "unknown key": await accessToken({ email }, { kid: "k2" }),
+    unsigned: await accessToken({ email }, { alg: "none" }),
+    "changed claims": `${head}.${base64url(JSON.stringify({ email, aud: ["lab-aud"], iss: "https://team.example", exp: 9e9 }))}.${signature}`,
+  };
+  for (const [name, token] of Object.entries(refused)) assert.equal(await who(token), null, name);
+
+  resetAccessCache();
+  const down = async () => new Response("", { status: 500 });
+  assert.equal(await identify(adminRequest({ headers: OWNER }), ACCESS, down), null);
 });
 
-test("owner page reads and changes nothing for a visitor or a form on another site", async () => {
-  const store = new Proxy({}, { get: (_, name) => () => assert.fail(`${String(name)} was called`) });
-  assert.equal((await handleAdmin(adminRequest(), undefined, store)).status, 404);
-  assert.equal((await handleAdmin(adminRequest(), OWNER_TOKEN, store)).status, 401);
-  const post = (headers) => adminRequest({ method: "POST", headers, body: "id=1&status=closed" }, "/pull-request");
-  assert.equal((await handleAdmin(post({ origin: "https://lab.example" }), OWNER_TOKEN, store)).status, 401);
-  for (const origin of ["https://evil.example", "null"]) {
-    assert.equal((await handleAdmin(post({ ...basic(OWNER_TOKEN), origin }), OWNER_TOKEN, store)).status, 403);
-  }
-  assert.equal((await handleAdmin(post(basic(OWNER_TOKEN)), OWNER_TOKEN, store)).status, 403);
+test("owner page reads and changes nothing for a visitor, an agent or a form on another site", async () => {
+  assert.equal((await admin({ headers: OWNER }, "", untouched, {})).status, 404);
+  assert.equal((await admin({ headers: OWNER }, "", untouched, { ACCESS_AUD: "lab-aud" })).status, 404);
+  assert.equal((await admin({}, "", untouched)).status, 403);
+  assert.equal((await admin({ headers: AGENT }, "", untouched)).status, 403);
+  const post = (headers) => admin({ method: "POST", headers, body: "id=1&status=closed" }, "/pull-request", untouched);
+  assert.equal((await post({ origin: "https://lab.example" })).status, 403);
+  assert.equal((await post({ ...AGENT, origin: "https://lab.example" })).status, 403);
+  assert.equal((await post({ ...OWNER, origin: "https://evil.example" })).status, 403);
+  assert.equal((await post({ ...OWNER, origin: "null" })).status, 403);
+  assert.equal((await post(OWNER)).status, 403);
+});
+
+test("agent tools need a sign-in and record who acted", async () => {
+  const call = { name: "reply", arguments: { conversation: "c1", body: "hello" } };
+  assert.equal((await mcp({}, "tools/call", call, untouched)).status, 403);
+  assert.equal((await mcp(OWNER, "tools/call", call, untouched, { origin: "https://evil.example" })).status, 403);
+  assert.equal((await mcp(OWNER, "tools/call", call, untouched, { "content-type": "text/plain" })).status, 415);
+  assert.equal((await admin({ headers: AGENT }, "/mcp", untouched)).status, 405);
+
+  const calls = [];
+  const record = (name) => async (...args) => (calls.push([name, ...args]), null);
+  const store = {
+    addOwnerReply: record("reply"),
+    setPullRequestStatus: record("pull request"),
+    setSuggestionStatus: async () => "That suggestion does not exist.",
+    getOwnerView: async () => ({
+      conversations: [],
+      conversationCount: 0,
+      liveVersion: 5,
+      pullRequests: [{ id: 7, note: "n", changes: [{ path: "a", new: "b" }], previewDiff: "+b", status: "open" }],
+      suggestions: [],
+    }),
+  };
+  await mcp(AGENT, "tools/call", call, store);
+  await mcp(OWNER, "tools/call", call, store);
+  await mcp(AGENT, "tools/call", { name: "set_pull_request_status", arguments: { id: 7, status: "merged", version: 5, answer: "Thanks" } }, store);
+  assert.deepEqual(calls, [
+    ["reply", "c1", "hello", "owner-agent"],
+    ["reply", "c1", "hello", "owner"],
+    ["pull request", 7, "merged", "Thanks", 5, "owner-agent"],
+  ]);
+
+  const text = async (params) => (await mcp(AGENT, "tools/call", params, store)).body.result;
+  const queue = JSON.parse((await text({ name: "read_queue" })).content[0].text);
+  assert.deepEqual(queue.pullRequests, [{ id: 7, note: "n", status: "open", hasChange: true }]);
+  const one = JSON.parse((await text({ name: "read_pull_request", arguments: { id: 7 } })).content[0].text);
+  assert.deepEqual(one.changes, [{ path: "a", new: "b" }]);
+  assert.equal((await text({ name: "read_pull_request", arguments: { id: 8 } })).isError, true);
+  assert.equal((await text({ name: "set_suggestion_status", arguments: { id: 1, status: "accepted" } })).isError, true);
+  assert.equal((await text({ name: "merge_everything" })).isError, true);
+  assert.equal((await mcp(AGENT, "tools/list", {}, store)).body.result.tools.length, 6);
 });
 
 test("owner page escapes everything that a visitor sent", async () => {
@@ -251,7 +338,7 @@ test("owner page escapes everything that a visitor sent", async () => {
       liveVersion: 1,
     }),
   };
-  const res = await handleAdmin(adminRequest({ headers: basic(OWNER_TOKEN) }), OWNER_TOKEN, store);
+  const res = await admin({ headers: OWNER }, "", store);
   assert.equal(res.status, 200);
   assert.doesNotMatch(await res.text(), /<script/);
   assert.match(res.headers.get("content-security-policy"), /default-src 'none'/);

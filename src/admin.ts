@@ -1,13 +1,14 @@
 // The owner page at /_fabric/admin: read and answer inbox conversations, and record what became
 // of pull requests and suggestions. It is plain HTML with forms and no script.
 //
-// The page exists only when the FABRIC_OWNER_TOKEN secret is set. The browser asks for it with
-// HTTP Basic sign-in: any user name, and the token as the password.
+// Cloudflare Access signs the owner in. Without ACCESS_TEAM_DOMAIN and ACCESS_AUD there is no page.
+// Agents use the same address with a service token, and only the tools at /_fabric/admin/mcp.
 
+import { identify, isAccessConfigured, type AccessConfig, type Role } from "./access.ts";
+import { handleAdminMcp } from "./admin-mcp.ts";
 import { readBodyWithCap } from "./ssrf.ts";
 import type { FabricLabStore, InboxConversation, OwnerView, PullRequestRecord, SuggestionRecord } from "./store.ts";
 
-export const MIN_OWNER_TOKEN_LENGTH = 20;
 const ADMIN_PATH = "/_fabric/admin";
 
 const HEADERS: Record<string, string> = {
@@ -24,36 +25,14 @@ export function escapeHtml(value: unknown): string {
   return String(value).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 }
 
-async function sameSecret(given: string, expected: string): Promise<boolean> {
-  const digest = async (s: string) => new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
-  const [a, b] = await Promise.all([digest(given), digest(expected)]);
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
-  return diff === 0;
-}
-
-// `token` is the configured secret. A missing or short one means that there is no owner page.
-export async function checkOwner(request: Request, token: string | undefined): Promise<"owner" | "ask" | "off"> {
-  if (!token || token.length < MIN_OWNER_TOKEN_LENGTH) return "off";
-  const match = /^Basic ([A-Za-z0-9+/=]+)$/i.exec(request.headers.get("authorization") ?? "");
-  if (!match) return "ask";
-  let decoded: string;
-  try {
-    decoded = new TextDecoder().decode(Uint8Array.from(atob(match[1]), (c) => c.charCodeAt(0)));
-  } catch {
-    return "ask";
-  }
-  const password = decoded.slice(decoded.indexOf(":") + 1);
-  return (await sameSecret(password, token)) ? "owner" : "ask";
-}
-
-const AUTHOR_LABEL = { them: "Sender", agent: "AI reply", owner: "You" };
+const AUTHOR_LABEL = { them: "Sender", agent: "AI reply", owner: "You", "owner-agent": "Your agent" };
+const by = (role: Role | null) => (role ? ` by ${role === "owner" ? "you" : "your agent"}` : "");
 const time = (at: number) => `<time>${new Date(at).toISOString().slice(0, 16).replace("T", " ")} UTC</time>`;
 
 function renderConversation(c: InboxConversation): string {
-  const answered = c.messages.some((m) => m.author === "owner");
+  const answered = c.messages.some((m) => m.author === "owner" || m.author === "owner-agent");
   return `<details class="admin-item">
-  <summary><strong>${escapeHtml(c.messages[0].body.slice(0, 120))}</strong> <span class="badge">${c.messages.length} messages${answered ? " · you replied" : ""}</span> ${time(c.lastAt)}</summary>
+  <summary><strong>${escapeHtml(c.messages[0].body.slice(0, 120))}</strong> <span class="badge">${c.messages.length} messages${answered ? " · answered" : ""}</span> ${time(c.lastAt)}</summary>
   ${c.messages.map((m) => `<div class="msg ${m.author}"><span class="msg-role">${AUTHOR_LABEL[m.author]} · ${time(m.at)}</span>${escapeHtml(m.body)}</div>`).join("\n  ")}
   <form method="post" action="${ADMIN_PATH}/reply">
     <input type="hidden" name="conversation" value="${escapeHtml(c.conversation)}">
@@ -66,7 +45,7 @@ function renderConversation(c: InboxConversation): string {
 function renderPullRequest(pr: PullRequestRecord, liveVersion: number): string {
   const open = pr.status === "open";
   return `<details class="admin-item"${open ? " open" : ""}>
-  <summary><strong>#${pr.id}</strong> <span class="badge">${escapeHtml(pr.status)}${pr.mergedVersion ? ` in version ${pr.mergedVersion}` : ""}</span> ${time(pr.at)}</summary>
+  <summary><strong>#${pr.id}</strong> <span class="badge">${escapeHtml(pr.status)}${pr.mergedVersion ? ` in version ${pr.mergedVersion}` : ""}${by(pr.decidedBy)}</span> ${time(pr.at)}</summary>
   <p class="admin-text">${escapeHtml(pr.note)}</p>
   ${pr.sourceUrl ? `<p class="admin-text">Source: ${escapeHtml(pr.sourceUrl)}</p>` : ""}
   ${pr.previewDiff ? `<pre><code>${escapeHtml(pr.previewDiff)}</code></pre>` : ""}
@@ -79,7 +58,7 @@ function renderPullRequest(pr: PullRequestRecord, liveVersion: number): string {
     <label>Live in version <input name="version" type="number" min="1" max="${liveVersion}" value="${liveVersion}"></label>
     <button class="primary" name="status" value="merged">Mark as merged</button>
     <button name="status" value="closed">Close</button>`
-        : `${pr.answer ? `<p class="admin-text">Your answer: ${escapeHtml(pr.answer)}</p>` : ""}
+        : `${pr.answer ? `<p class="admin-text">Answer: ${escapeHtml(pr.answer)}</p>` : ""}
     <button name="status" value="open">Reopen</button>`
     }
   </form>
@@ -88,7 +67,7 @@ function renderPullRequest(pr: PullRequestRecord, liveVersion: number): string {
 
 function renderSuggestion(s: SuggestionRecord): string {
   return `<div class="admin-item">
-  <p><strong>#${s.id}</strong> <span class="badge">${escapeHtml(s.status)}</span> ${time(s.at)}</p>
+  <p><strong>#${s.id}</strong> <span class="badge">${escapeHtml(s.status)}${by(s.decidedBy)}</span> ${time(s.at)}</p>
   <pre><code>- ${escapeHtml(s.oldText)}\n+ ${escapeHtml(s.newText)}</code></pre>
   ${s.note ? `<p class="admin-text">${escapeHtml(s.note)}</p>` : ""}
   <form method="post" action="${ADMIN_PATH}/suggestion">
@@ -137,19 +116,18 @@ const problem = (message: string, status: number) =>
 
 export async function handleAdmin(
   request: Request,
-  token: string | undefined,
+  config: AccessConfig,
   store: DurableObjectStub<FabricLabStore>,
+  fetchImpl?: typeof fetch,
 ): Promise<Response> {
   const url = new URL(request.url);
-  const access = await checkOwner(request, token);
-  if (access === "off") {
+  if (!isAccessConfigured(config)) {
     return new Response('{"error":"Not found"}\n', { status: 404, headers: { "Content-Type": "application/json", ...HEADERS } });
   }
-  if (access === "ask") {
-    return page("<p>Sign in with any user name, and the owner token as the password.</p>", 401, {
-      "WWW-Authenticate": 'Basic realm="Fabric Protocol Lab owner", charset="UTF-8"',
-    });
-  }
+  const who = await identify(request, config, fetchImpl);
+  if (!who) return page("<p>This page needs the owner's Cloudflare Access sign-in, and this request came without a valid one.</p>", 403);
+  if (url.pathname === `${ADMIN_PATH}/mcp`) return handleAdminMcp(request, who, store, HEADERS);
+  if (who.role !== "owner") return page(`<p>Agents use the tools at ${ADMIN_PATH}/mcp.</p>`, 403);
 
   if (url.pathname === ADMIN_PATH && request.method === "GET") {
     const { conversations, conversationCount, pullRequests, suggestions, liveVersion } =
@@ -159,6 +137,7 @@ export async function handleAdmin(
       `<section class="panel"><h2>${title}</h2>${note ? `<p>${note}</p>` : ""}${items.join("\n") || `<p>${empty}</p>`}</section>`;
     return page(
       [
+        `<p>Signed in as <strong>${escapeHtml(who.name)}</strong>. <a href="/cdn-cgi/access/logout">Sign out</a></p>`,
         done ? `<p class="admin-done" role="status">${done}</p>` : "",
         section(
           `Inbox (${conversationCount})`,
@@ -186,10 +165,10 @@ export async function handleAdmin(
     const field = (name: string) => form.get(name) ?? "";
     const action = url.pathname.slice(ADMIN_PATH.length + 1);
     let error: string | null;
-    if (action === "reply") error = await store.addOwnerReply(field("conversation"), field("body"));
+    if (action === "reply") error = await store.addOwnerReply(field("conversation"), field("body"), who.role);
     else if (action === "pull-request") {
-      error = await store.setPullRequestStatus(Number(field("id")), field("status"), field("answer"), Number(field("version")));
-    } else if (action === "suggestion") error = await store.setSuggestionStatus(Number(field("id")), field("status"));
+      error = await store.setPullRequestStatus(Number(field("id")), field("status"), field("answer"), Number(field("version")), who.role);
+    } else if (action === "suggestion") error = await store.setSuggestionStatus(Number(field("id")), field("status"), who.role);
     else return problem("Not found.", 404);
     if (error) return problem(error, 400);
     return new Response(null, { status: 303, headers: { Location: `${ADMIN_PATH}?done=${action}`, ...HEADERS } });

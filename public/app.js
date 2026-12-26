@@ -506,7 +506,7 @@ const inboxStatus = document.getElementById("inbox-status");
 function appendInboxMessage(role, text) {
   inboxThread.appendChild(
     el("div", { className: `msg ${role}` }, [
-      el("span", { className: "msg-role", textContent: role === "them" ? "You / Agent" : role === "owner" ? "Site owner" : "Lab Inbox" }),
+      el("span", { className: "msg-role", textContent: role === "them" ? "You / Agent" : role === "owner" ? "Site owner" : role === "owner-agent" ? "Site owner's agent" : "Lab Inbox" }),
       document.createTextNode(text),
     ]),
   );
@@ -526,7 +526,7 @@ async function loadInboxThread(convId) {
     }
     const data = await res.json();
     for (const m of data.messages || []) {
-      appendInboxMessage(m.author === "them" || m.author === "owner" ? m.author : "agent", String(m.body || ""));
+      appendInboxMessage(["them", "owner", "owner-agent"].includes(m.author) ? m.author : "agent", String(m.body || ""));
     }
     setStatus(inboxStatus, `Active thread: /_fabric/inbox/${convId}`, "ok");
   } catch (err) {

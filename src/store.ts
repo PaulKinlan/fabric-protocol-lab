@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import type { Role } from "./access.ts";
 import { generateInboxReply } from "./inbox-agent.ts";
 import { applyChangesDryRun, sha256Hex } from "./protocol.ts";
 import { SEED_DOCUMENT_TEXT, SEED_FILES, SEED_VERSION_NOTE } from "./seed.ts";
@@ -24,6 +25,7 @@ export interface PullRequestRecord {
   status: string;
   mergedVersion: number | null;
   answer: string | null;
+  decidedBy: Role | null;
   at: number;
 }
 
@@ -33,11 +35,12 @@ export interface SuggestionRecord {
   newText: string;
   note: string;
   status: string;
+  decidedBy: Role | null;
   at: number;
 }
 
 export interface InboxMessage {
-  author: "them" | "agent" | "owner";
+  author: "them" | "agent" | Role;
   body: string;
   at: number;
 }
@@ -152,6 +155,14 @@ export class FabricLabStore extends DurableObject<StoreEnv> {
       this.ctx.storage.sql.exec("ALTER TABLE pull_requests ADD COLUMN answer TEXT");
     } catch {
       // Already migrated.
+    }
+
+    for (const table of ["pull_requests", "suggestions"]) {
+      try {
+        this.ctx.storage.sql.exec(`ALTER TABLE ${table} ADD COLUMN decided_by TEXT`);
+      } catch {
+        // Already migrated.
+      }
     }
 
     const existing = this.sqlExec<{ id: number }>("SELECT id FROM versions LIMIT 1");
@@ -337,9 +348,10 @@ export class FabricLabStore extends DurableObject<StoreEnv> {
       status: string;
       merged_version: number | null;
       answer: string | null;
+      decided_by: Role | null;
       at: number;
     }>(
-      "SELECT id, base, kind, note, changes_json, source_url, preview_diff, status, merged_version, answer, at FROM pull_requests ORDER BY id DESC LIMIT ?",
+      "SELECT id, base, kind, note, changes_json, source_url, preview_diff, status, merged_version, answer, decided_by, at FROM pull_requests ORDER BY id DESC LIMIT ?",
       limit,
     );
     return rows.map((r) => ({
@@ -353,6 +365,7 @@ export class FabricLabStore extends DurableObject<StoreEnv> {
       status: r.status === "queued" ? "open" : r.status,
       mergedVersion: r.merged_version,
       answer: r.answer,
+      decidedBy: r.decided_by,
       at: r.at,
     }));
   }
@@ -424,6 +437,7 @@ export class FabricLabStore extends DurableObject<StoreEnv> {
         status: "open",
         mergedVersion: null,
         answer: null,
+        decidedBy: null,
         at: now,
       },
     };
@@ -463,8 +477,9 @@ export class FabricLabStore extends DurableObject<StoreEnv> {
       new_text: string;
       note: string;
       status: string;
+      decided_by: Role | null;
       at: number;
-    }>("SELECT id, old_text, new_text, note, status, at FROM suggestions ORDER BY id DESC LIMIT ?", limit);
+    }>("SELECT id, old_text, new_text, note, status, decided_by, at FROM suggestions ORDER BY id DESC LIMIT ?", limit);
     return {
       text: SEED_DOCUMENT_TEXT,
       pendingCount: cnt,
@@ -474,6 +489,7 @@ export class FabricLabStore extends DurableObject<StoreEnv> {
         newText: r.new_text,
         note: r.note,
         status: r.status,
+        decidedBy: r.decided_by,
         at: r.at,
       })),
     };
@@ -525,6 +541,7 @@ export class FabricLabStore extends DurableObject<StoreEnv> {
         newText: newText.slice(0, 2000),
         note,
         status: "pending",
+        decidedBy: null,
         at: now,
       },
     };
@@ -662,39 +679,46 @@ export class FabricLabStore extends DurableObject<StoreEnv> {
     };
   }
 
-  async addOwnerReply(conversation: string, body: string): Promise<string | null> {
+  async addOwnerReply(conversation: string, body: string, by: Role): Promise<string | null> {
     const text = body.trim().slice(0, 4000);
     if (!text) return "Write a reply first.";
     if (!(await this.getInboxThread(conversation))) return "That conversation does not exist.";
     this.ctx.storage.sql.exec(
-      "INSERT INTO inbox_messages (conversation, author, body, at) VALUES (?, 'owner', ?, ?)",
+      "INSERT INTO inbox_messages (conversation, author, body, at) VALUES (?, ?, ?, ?)",
       conversation,
+      by,
       text,
       Date.now(),
     );
     return null;
   }
 
-  async setPullRequestStatus(id: number, status: string, answer: string, version: number): Promise<string | null> {
+  async setPullRequestStatus(id: number, status: string, answer: string, version: number, by: Role): Promise<string | null> {
     if (!["open", "merged", "closed"].includes(status)) return "Unknown status.";
     const live = await this.getLiveVersion();
     if (status === "merged" && !(Number.isInteger(version) && version >= 1 && version <= live.id)) {
       return `Give the version that has the change, from 1 to ${live.id}.`;
     }
     const updated = this.sqlExec<{ id: number }>(
-      "UPDATE pull_requests SET status = ?, merged_version = ?, answer = ? WHERE id = ? RETURNING id",
+      "UPDATE pull_requests SET status = ?, merged_version = ?, answer = ?, decided_by = ? WHERE id = ? RETURNING id",
       status,
       status === "merged" ? version : null,
       status === "open" ? null : answer.trim().slice(0, 1000) || null,
+      status === "open" ? null : by,
       id,
     );
     return updated.length > 0 ? null : "That pull request does not exist.";
   }
 
-  async setSuggestionStatus(id: number, status: string): Promise<string | null> {
+  async setSuggestionStatus(id: number, status: string, by: Role): Promise<string | null> {
     if (!["pending", "accepted", "declined"].includes(status)) return "Unknown status.";
     await this.ensureReady();
-    const updated = this.sqlExec<{ id: number }>("UPDATE suggestions SET status = ? WHERE id = ? RETURNING id", status, id);
+    const updated = this.sqlExec<{ id: number }>(
+      "UPDATE suggestions SET status = ?, decided_by = ? WHERE id = ? RETURNING id",
+      status,
+      status === "pending" ? null : by,
+      id,
+    );
     return updated.length > 0 ? null : "That suggestion does not exist.";
   }
 

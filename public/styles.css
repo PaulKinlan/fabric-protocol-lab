@@ -501,6 +501,12 @@ code {
   max-width: 92%;
 }
 
+.msg.owner {
+  background: var(--ok-bg);
+  align-self: flex-start;
+  max-width: 92%;
+}
+
 .msg-role {
   display: block;
   font: 11px/1.2 var(--mono);
@@ -514,4 +520,80 @@ code {
   .two-col {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+a.button {
+  display: inline-block;
+  padding: 8px 12px;
+  border-radius: var(--radius);
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+/* Owner page */
+.admin-page .panel {
+  margin-top: 16px;
+}
+
+.admin-item {
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+}
+
+.admin-item summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.admin-page time {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.admin-item .msg {
+  margin-top: 8px;
+}
+
+.admin-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.admin-item form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.admin-item label:has(textarea) {
+  flex: 1 1 100%;
+}
+
+.admin-item textarea {
+  display: block;
+  width: 100%;
+  margin-top: 4px;
+}
+
+.admin-item input[type="number"] {
+  width: 6em;
+}
+
+.admin-page input,
+.admin-page textarea {
+  font-size: 16px;
+}
+
+.admin-page button {
+  min-height: 44px;
+}
+
+.admin-done {
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  background: var(--ok-bg);
 }

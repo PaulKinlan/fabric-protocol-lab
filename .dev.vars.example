@@ -1,0 +1,2 @@
+# Password for the owner page at /_fabric/admin. At least 20 characters. Leave empty for no owner page.
+FABRIC_OWNER_TOKEN=

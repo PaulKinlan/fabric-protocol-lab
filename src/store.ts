@@ -22,6 +22,8 @@ export interface PullRequestRecord {
   sourceUrl: string | null;
   previewDiff: string | null;
   status: string;
+  mergedVersion: number | null;
+  answer: string | null;
   at: number;
 }
 
@@ -40,6 +42,21 @@ export interface InboxMessage {
   at: number;
 }
 
+export interface InboxConversation {
+  conversation: string;
+  lastAt: number;
+  messages: InboxMessage[];
+}
+
+export interface OwnerView {
+  conversations: InboxConversation[];
+  conversationCount: number;
+  pullRequests: PullRequestRecord[];
+  suggestions: SuggestionRecord[];
+  liveVersion: number;
+}
+
+const OWNER_LIST_LIMIT = 50;
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
 
@@ -57,23 +74,6 @@ function constantTimeEqual(a: string, b: string): boolean {
   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return diff === 0;
 }
-
-// This site has no owner sign-in, so a pull request is merged on GitHub and recorded here.
-// `at` is part of the match so that a fork's own pull requests are never marked.
-export const MERGED_PULL_REQUESTS = [
-  {
-    id: 2,
-    at: 1798273681256,
-    version: 3,
-    answer: "Merged, thank you. /llms.txt now says the same as /_fabric.",
-  },
-  {
-    id: 3,
-    at: 1798273728811,
-    version: 3,
-    answer: "Merged, thank you. A preview that is cut short now also says how many changed lines are missing.",
-  },
-];
 
 export class FabricLabStore extends DurableObject<StoreEnv> {
   private initialized = false;
@@ -152,15 +152,6 @@ export class FabricLabStore extends DurableObject<StoreEnv> {
       this.ctx.storage.sql.exec("ALTER TABLE pull_requests ADD COLUMN answer TEXT");
     } catch {
       // Already migrated.
-    }
-    for (const m of MERGED_PULL_REQUESTS) {
-      this.ctx.storage.sql.exec(
-        "UPDATE pull_requests SET status = 'merged', merged_version = ?, answer = ? WHERE id = ? AND at = ? AND status IN ('open', 'queued')",
-        m.version,
-        m.answer,
-        m.id,
-        m.at,
-      );
     }
 
     const existing = this.sqlExec<{ id: number }>("SELECT id FROM versions LIMIT 1");
@@ -315,8 +306,8 @@ export class FabricLabStore extends DurableObject<StoreEnv> {
     const exists = this.sqlExec<{ id: number }>("SELECT id FROM versions WHERE id = ?", targetId);
     if (exists.length === 0) return null;
 
-    const [{ prCount }] = this.sqlExec<{ prCount: number }>("SELECT count(*) AS prCount FROM pull_requests");
-    const [{ sugCount }] = this.sqlExec<{ sugCount: number }>("SELECT count(*) AS sugCount FROM suggestions");
+    const [{ prCount }] = this.sqlExec<{ prCount: number }>("SELECT count(*) AS prCount FROM pull_requests WHERE status IN ('open', 'queued')");
+    const [{ sugCount }] = this.sqlExec<{ sugCount: number }>("SELECT count(*) AS sugCount FROM suggestions WHERE status = 'pending'");
     const [{ threadCount }] = this.sqlExec<{ threadCount: number }>("SELECT count(DISTINCT conversation) AS threadCount FROM inbox_messages");
 
     return {
@@ -333,7 +324,7 @@ export class FabricLabStore extends DurableObject<StoreEnv> {
     };
   }
 
-  async listPullRequests(): Promise<PullRequestRecord[]> {
+  async listPullRequests(limit = 20): Promise<PullRequestRecord[]> {
     await this.ensureReady();
     const rows = this.sqlExec<{
       id: number;
@@ -344,8 +335,13 @@ export class FabricLabStore extends DurableObject<StoreEnv> {
       source_url: string | null;
       preview_diff: string | null;
       status: string;
+      merged_version: number | null;
+      answer: string | null;
       at: number;
-    }>("SELECT id, base, kind, note, changes_json, source_url, preview_diff, status, at FROM pull_requests ORDER BY id DESC LIMIT 20");
+    }>(
+      "SELECT id, base, kind, note, changes_json, source_url, preview_diff, status, merged_version, answer, at FROM pull_requests ORDER BY id DESC LIMIT ?",
+      limit,
+    );
     return rows.map((r) => ({
       id: r.id,
       base: r.base,
@@ -355,6 +351,8 @@ export class FabricLabStore extends DurableObject<StoreEnv> {
       sourceUrl: r.source_url,
       previewDiff: r.preview_diff,
       status: r.status === "queued" ? "open" : r.status,
+      mergedVersion: r.merged_version,
+      answer: r.answer,
       at: r.at,
     }));
   }
@@ -424,6 +422,8 @@ export class FabricLabStore extends DurableObject<StoreEnv> {
         sourceUrl: input.sourceUrl ?? null,
         previewDiff,
         status: "open",
+        mergedVersion: null,
+        answer: null,
         at: now,
       },
     };
@@ -454,9 +454,9 @@ export class FabricLabStore extends DurableObject<StoreEnv> {
     return { ok: true, id: r.id, status: prStatus, version: r.merged_version ?? null, answer: r.answer ?? null };
   }
 
-  async listSuggestions(): Promise<{ text: string; pendingCount: number; recent: SuggestionRecord[] }> {
+  async listSuggestions(limit = 20): Promise<{ text: string; pendingCount: number; recent: SuggestionRecord[] }> {
     await this.ensureReady();
-    const [{ cnt }] = this.sqlExec<{ cnt: number }>("SELECT count(*) AS cnt FROM suggestions");
+    const [{ cnt }] = this.sqlExec<{ cnt: number }>("SELECT count(*) AS cnt FROM suggestions WHERE status = 'pending'");
     const rows = this.sqlExec<{
       id: number;
       old_text: string;
@@ -464,7 +464,7 @@ export class FabricLabStore extends DurableObject<StoreEnv> {
       note: string;
       status: string;
       at: number;
-    }>("SELECT id, old_text, new_text, note, status, at FROM suggestions ORDER BY id DESC LIMIT 20");
+    }>("SELECT id, old_text, new_text, note, status, at FROM suggestions ORDER BY id DESC LIMIT ?", limit);
     return {
       text: SEED_DOCUMENT_TEXT,
       pendingCount: cnt,
@@ -534,8 +534,8 @@ export class FabricLabStore extends DurableObject<StoreEnv> {
     const q = question.toLowerCase();
     const manifest = await this.getSourceManifest("live");
     const files = manifest ? Object.keys(manifest.files) : [];
-    const [{ prCount }] = this.sqlExec<{ prCount: number }>("SELECT count(*) AS prCount FROM pull_requests");
-    const [{ sugCount }] = this.sqlExec<{ sugCount: number }>("SELECT count(*) AS sugCount FROM suggestions");
+    const [{ prCount }] = this.sqlExec<{ prCount: number }>("SELECT count(*) AS prCount FROM pull_requests WHERE status IN ('open', 'queued')");
+    const [{ sugCount }] = this.sqlExec<{ sugCount: number }>("SELECT count(*) AS sugCount FROM suggestions WHERE status = 'pending'");
 
     if (/file|source|tree|code|hash|sha/.test(q)) {
       return [
@@ -638,6 +638,64 @@ export class FabricLabStore extends DurableObject<StoreEnv> {
     return rows.length > 0
       ? rows.map((r) => ({ author: r.author as InboxMessage["author"], body: r.body, at: r.at }))
       : null;
+  }
+
+  // The methods below are for the owner page. Callers must check for the owner first. Those that
+  // change something return a message when it cannot be done, and null when it is.
+  async getOwnerView(): Promise<OwnerView> {
+    await this.ensureReady();
+    const [{ total }] = this.sqlExec<{ total: number }>("SELECT count(DISTINCT conversation) AS total FROM inbox_messages");
+    const latest = this.sqlExec<{ conversation: string; last_at: number }>(
+      "SELECT conversation, max(at) AS last_at FROM inbox_messages GROUP BY conversation ORDER BY last_at DESC LIMIT ?",
+      OWNER_LIST_LIMIT,
+    );
+    const conversations: InboxConversation[] = [];
+    for (const { conversation, last_at } of latest) {
+      conversations.push({ conversation, lastAt: last_at, messages: (await this.getInboxThread(conversation)) ?? [] });
+    }
+    return {
+      conversations,
+      conversationCount: total,
+      pullRequests: await this.listPullRequests(OWNER_LIST_LIMIT),
+      suggestions: (await this.listSuggestions(OWNER_LIST_LIMIT)).recent,
+      liveVersion: (await this.getLiveVersion()).id,
+    };
+  }
+
+  async addOwnerReply(conversation: string, body: string): Promise<string | null> {
+    const text = body.trim().slice(0, 4000);
+    if (!text) return "Write a reply first.";
+    if (!(await this.getInboxThread(conversation))) return "That conversation does not exist.";
+    this.ctx.storage.sql.exec(
+      "INSERT INTO inbox_messages (conversation, author, body, at) VALUES (?, 'owner', ?, ?)",
+      conversation,
+      text,
+      Date.now(),
+    );
+    return null;
+  }
+
+  async setPullRequestStatus(id: number, status: string, answer: string, version: number): Promise<string | null> {
+    if (!["open", "merged", "closed"].includes(status)) return "Unknown status.";
+    const live = await this.getLiveVersion();
+    if (status === "merged" && !(Number.isInteger(version) && version >= 1 && version <= live.id)) {
+      return `Give the version that has the change, from 1 to ${live.id}.`;
+    }
+    const updated = this.sqlExec<{ id: number }>(
+      "UPDATE pull_requests SET status = ?, merged_version = ?, answer = ? WHERE id = ? RETURNING id",
+      status,
+      status === "merged" ? version : null,
+      status === "open" ? null : answer.trim().slice(0, 1000) || null,
+      id,
+    );
+    return updated.length > 0 ? null : "That pull request does not exist.";
+  }
+
+  async setSuggestionStatus(id: number, status: string): Promise<string | null> {
+    if (!["pending", "accepted", "declined"].includes(status)) return "Unknown status.";
+    await this.ensureReady();
+    const updated = this.sqlExec<{ id: number }>("UPDATE suggestions SET status = ? WHERE id = ? RETURNING id", status, id);
+    return updated.length > 0 ? null : "That suggestion does not exist.";
   }
 
   async checkProbeRateLimit(senderKey: string): Promise<boolean> {

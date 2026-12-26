@@ -10,6 +10,7 @@ const root = path.resolve(here, "..");
 import { assertSafePublicHttpsUrl, ProbeSecurityError } from "../src/ssrf.ts";
 import { buildLabUiUrl, parseLabUiState } from "../public/ui-state.js";
 import { extractAiText, generateInboxReply, INBOX_AI_MODELS, selectSourceContext } from "../src/inbox-agent.ts";
+import { checkOwner, escapeHtml, handleAdmin } from "../src/admin.ts";
 import { SEED_FILES } from "../src/seed.ts";
 import { applyChangesDryRun, discoverFabricEndpoints, sanitizeRepoPath, sha256Hex } from "../src/protocol.ts";
 
@@ -209,4 +210,49 @@ test("preview diff shows only the lines that changed when a line is added", () =
   ]);
   assert.equal(wide.ok, true);
   assert.match(wide.diff, /\(32 more changed lines not shown\)/);
+});
+
+const OWNER_TOKEN = "a-long-enough-test-token";
+const basic = (password) => ({ authorization: `Basic ${btoa(`paul:${password}`)}` });
+const adminRequest = (init, suffix = "") => new Request(`https://lab.example/_fabric/admin${suffix}`, init);
+
+test("owner page is off without a long enough token, and asks for the right one", async () => {
+  const signedIn = adminRequest({ headers: basic(OWNER_TOKEN) });
+  assert.equal(await checkOwner(signedIn, undefined), "off");
+  assert.equal(await checkOwner(adminRequest({ headers: basic("short") }), "short"), "off");
+  assert.equal(await checkOwner(adminRequest({ headers: basic("") }), ""), "off");
+  assert.equal(await checkOwner(adminRequest(), OWNER_TOKEN), "ask");
+  assert.equal(await checkOwner(adminRequest({ headers: basic("wrong") }), OWNER_TOKEN), "ask");
+  assert.equal(await checkOwner(adminRequest({ headers: { authorization: "Basic %%%" } }), OWNER_TOKEN), "ask");
+  assert.equal(await checkOwner(signedIn, OWNER_TOKEN), "owner");
+});
+
+test("owner page reads and changes nothing for a visitor or a form on another site", async () => {
+  const store = new Proxy({}, { get: (_, name) => () => assert.fail(`${String(name)} was called`) });
+  assert.equal((await handleAdmin(adminRequest(), undefined, store)).status, 404);
+  assert.equal((await handleAdmin(adminRequest(), OWNER_TOKEN, store)).status, 401);
+  const post = (headers) => adminRequest({ method: "POST", headers, body: "id=1&status=closed" }, "/pull-request");
+  assert.equal((await handleAdmin(post({ origin: "https://lab.example" }), OWNER_TOKEN, store)).status, 401);
+  for (const origin of ["https://evil.example", "null"]) {
+    assert.equal((await handleAdmin(post({ ...basic(OWNER_TOKEN), origin }), OWNER_TOKEN, store)).status, 403);
+  }
+  assert.equal((await handleAdmin(post(basic(OWNER_TOKEN)), OWNER_TOKEN, store)).status, 403);
+});
+
+test("owner page escapes everything that a visitor sent", async () => {
+  assert.equal(escapeHtml(`<a b="c" d='e'>&`), "&#60;a b=&#34;c&#34; d=&#39;e&#39;&#62;&#38;");
+  const bad = "</textarea><script>x</script>";
+  const store = {
+    getOwnerView: async () => ({
+      conversations: [{ conversation: bad, lastAt: 1, messages: [{ author: "them", body: bad, at: 1 }] }],
+      conversationCount: 1,
+      pullRequests: [{ id: 1, base: 1, kind: "patch", note: bad, changes: [{ path: bad }], sourceUrl: bad, previewDiff: bad, status: "closed", mergedVersion: null, answer: bad, at: 1 }],
+      suggestions: [{ id: 1, oldText: bad, newText: bad, note: bad, status: "pending", at: 1 }],
+      liveVersion: 1,
+    }),
+  };
+  const res = await handleAdmin(adminRequest({ headers: basic(OWNER_TOKEN) }), OWNER_TOKEN, store);
+  assert.equal(res.status, 200);
+  assert.doesNotMatch(await res.text(), /<script/);
+  assert.match(res.headers.get("content-security-policy"), /default-src 'none'/);
 });

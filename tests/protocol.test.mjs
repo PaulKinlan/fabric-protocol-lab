@@ -106,6 +106,29 @@ test("discoverFabricEndpoints reads Link header, HTML rel links, and hidden hint
   assert.match(res.hiddenHint ?? "", /GET \/fabric\/api\/suggest/);
 });
 
+test("discoverFabricEndpoints does not double-append /_fabric when probing a /_fabric URL", () => {
+  assert.equal(
+    discoverFabricEndpoints("https://stevekrouse.com/_fabric", new Headers(), "plain text").resolvedFabricUrl,
+    "https://stevekrouse.com/_fabric",
+  );
+  assert.equal(
+    discoverFabricEndpoints("https://stevekrouse.com/_fabric/", new Headers(), "plain text").resolvedFabricUrl,
+    "https://stevekrouse.com/_fabric",
+  );
+  assert.equal(
+    discoverFabricEndpoints("https://stevekrouse.com/_fabric/code", new Headers(), "<html></html>").resolvedFabricUrl,
+    "https://stevekrouse.com/_fabric",
+  );
+  assert.equal(
+    discoverFabricEndpoints("https://fabric-ewa.kinlan-test.workers.dev/demos/beats/_fabric", new Headers(), "plain text").resolvedFabricUrl,
+    "https://fabric-ewa.kinlan-test.workers.dev/demos/beats/_fabric",
+  );
+  assert.equal(
+    discoverFabricEndpoints("https://example.com/", new Headers(), "<html></html>").resolvedFabricUrl,
+    "https://example.com/_fabric",
+  );
+});
+
 test("sha256Hex returns 64-character lowercase hex digest", async () => {
   const hash = await sha256Hex("hello");
   assert.equal(hash, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");

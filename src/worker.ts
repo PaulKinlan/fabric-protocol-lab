@@ -210,13 +210,18 @@ async function runLiveProbe(targetUrl: string, selfOrigin: string, env: Env): Pr
     discovery.hiddenHint ? "hidden agent hint" : null,
   ].filter(Boolean);
 
+  const isDirectFabric = /\/_fabric(?:\/|$)/.test(new URL(pageResult.finalUrl).pathname);
   steps.push({
     name: "1. Page discovery",
     url: pageResult.finalUrl,
     status: pageResult.status,
     ok: pageResult.status >= 200 && pageResult.status < 300,
     elapsedMs: pageResult.elapsedMs,
-    detail: discoveryHits.length > 0 ? `Detected: ${discoveryHits.join(", ")}` : "No explicit rel=fabric header or tag; falling back to /_fabric.",
+    detail: discoveryHits.length > 0
+      ? `Detected: ${discoveryHits.join(", ")}`
+      : isDirectFabric
+        ? `Target is already a /_fabric endpoint; probing ${discovery.resolvedFabricUrl} directly.`
+        : "No explicit rel=fabric header or tag; falling back to /_fabric.",
     data: discovery,
   });
 

@@ -95,7 +95,12 @@ export function discoverFabricEndpoints(pageUrl: string, headers: Headers, html:
     try {
       const u = new URL(pageUrl);
       const basePath = u.pathname.replace(/\/$/, "");
-      resolvedFabricUrl = new URL(`${basePath}/_fabric`, u.origin).href;
+      const fabricIdx = basePath.search(/\/_fabric(?:\/|$)/);
+      if (fabricIdx !== -1) {
+        resolvedFabricUrl = new URL(`${basePath.slice(0, fabricIdx)}/_fabric`, u.origin).href;
+      } else {
+        resolvedFabricUrl = new URL(`${basePath}/_fabric`, u.origin).href;
+      }
     } catch {
       resolvedFabricUrl = null;
     }

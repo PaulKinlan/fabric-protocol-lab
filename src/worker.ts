@@ -10,6 +10,7 @@ export interface Env {
   AI?: Ai;
 }
 
+const FABRIC_PROTOCOL_URL = "https://fabric.stevekrouse.com/protocol";
 const MAX_PR_BYTES = 256 * 1024;
 const MAX_INBOX_BYTES = 20 * 1024;
 
@@ -63,6 +64,7 @@ function textResponse(body: string, status = 200, extraHeaders: Record<string, s
 function buildFabricHelp(origin: string, version: number): string {
   return [
     "This is the Fabric Protocol Lab, hosted on Cloudflare Workers with a SQLite Durable Object.",
+    `It speaks the Fabric protocol: ${FABRIC_PROTOCOL_URL}`,
     "",
     `Its code (version ${version}): ${origin}/_fabric/source/live/<path> returns a file as text/plain. ${origin}/_fabric/source/${version} lists every file with its SHA-256 hash.`,
     "",
@@ -440,16 +442,18 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     }
 
     // Fabric discovery manifest
-    if (pathname === "/_fabric" && method === "GET") {
+    // /llms.txt says the same in plain words, for an agent that only knows to look there.
+    if ((pathname === "/_fabric" || pathname === "/llms.txt") && method === "GET") {
       const live = await store.getLiveVersion();
-      const wantsJson =
+      const wantsJson = pathname === "/_fabric" && (
         url.searchParams.get("format") === "json" ||
-        /\bjson\b/i.test(request.headers.get("accept") ?? "");
+        /\bjson\b/i.test(request.headers.get("accept") ?? ""));
       const help = buildFabricHelp(origin, live.id);
       if (wantsJson) {
         return jsonResponse(
           {
             app: `${origin}/`,
+            protocol: FABRIC_PROTOCOL_URL,
             version: String(live.id),
             source: `/_fabric/source/${live.id}`,
             data: `/_fabric/data/${live.id}`,

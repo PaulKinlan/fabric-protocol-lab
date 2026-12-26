@@ -101,6 +101,8 @@ h3 {
   max-width: 72ch;
 }
 
+.subtitle a { color: var(--accent); }
+
 .header-links {
   display: flex;
   flex-wrap: wrap;

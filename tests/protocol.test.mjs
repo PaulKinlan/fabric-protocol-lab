@@ -195,3 +195,18 @@ test("inbox agent extracts AI responses, prioritizes mentioned files, and handle
   assert.equal(fb.reply, "deterministic fallback");
   assert.equal(fb.model, null);
 });
+
+test("preview diff shows only the lines that changed when a line is added", () => {
+  const lines = Array.from({ length: 40 }, (_, i) => `line ${i + 1}`);
+  const base = { "a.txt": lines.join("\n") };
+
+  const added = applyChangesDryRun(base, [{ path: "a.txt", old: "line 3\n", new: "line 3\nnew line\n" }]);
+  assert.equal(added.ok, true);
+  assert.equal(added.diff, "--- a/a.txt\n+++ b/a.txt\n@@ line 4 @@\n+new line");
+
+  const wide = applyChangesDryRun(base, [
+    { path: "a.txt", new: ["first", ...lines.slice(1, -1), "last"].join("\n") },
+  ]);
+  assert.equal(wide.ok, true);
+  assert.match(wide.diff, /\(32 more changed lines not shown\)/);
+});

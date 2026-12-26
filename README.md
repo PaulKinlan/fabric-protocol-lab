@@ -33,6 +33,7 @@ flowchart LR
 | --- | --- | --- |
 | `/` | `GET` | Interactive workbench with `Link: </_fabric>; rel="fabric", </api/suggest>; rel="suggest"` headers and hidden agent hint |
 | `/_fabric` | `GET` | Content-negotiated manifest (`text/plain` default; `application/json` with `Accept: application/json`) |
+| `/llms.txt` | `GET` | The same plain text as `/_fabric`, for agents that only know to look there |
 | `/_fabric/versions` | `GET` | Version list (public metadata only) |
 | `/_fabric/source/:id` | `GET` | SHA-256 content-addressed file map (`:id` may be `live` or a version number) |
 | `/_fabric/source/:id/<path>` | `GET` | Raw file contents served as `text/plain; charset=utf-8` with `X-Content-Type-Options: nosniff` |

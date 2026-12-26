@@ -42,7 +42,9 @@ One Durable Object instance, named `public-lab-v1`, holds all state. Every read 
 
 | File | Responsibility |
 | --- | --- |
-| [src/admin.ts](../src/admin.ts) | Owner page and its sign-in check |
+| [src/admin.ts](../src/admin.ts) | Owner page |
+| [src/access.ts](../src/access.ts) | Checks who Cloudflare Access signed in |
+| [src/admin-mcp.ts](../src/admin-mcp.ts) | Owner tools for agents, as MCP |
 | [src/worker.ts](../src/worker.ts) | Routing, response headers, body size limits, and the probe steps |
 | [src/store.ts](../src/store.ts) | The Durable Object: schema, versions, queues, inbox and rate limits |
 | [src/protocol.ts](../src/protocol.ts) | Functions with no I/O: hashing, path checks, endpoint discovery and dry-run diffs |
@@ -97,14 +99,40 @@ flowchart TD
 ```
 
 - **Nothing here runs or publishes submitted content.** `applyChangesDryRun()` edits an in-memory copy to check the patch and produce a diff.
-- **Submissions stay open until the owner acts.** The owner page marks a pull request as merged or closed, with an answer that its sender sees at the `statusUrl`. The change itself is merged on GitHub. No route deletes anything.
+- **Submissions stay open until the owner acts.** The owner, or their agent, marks a pull request as merged or closed, with an answer that its sender sees at the `statusUrl`. The change itself is merged on GitHub. No route deletes anything.
 - **Pull request status needs a token.** `POST /_fabric/pull-requests` returns a `statusUrl` containing a random token. The queue itself is public.
 - **Inbox replies come from Workers AI.** The prompt contains the question, up to eight earlier messages and up to 20,000 characters of the live source. If both models fail, or there is no AI binding, a keyword-based reply is returned instead.
 - **An inbox conversation is protected only by its URL.** Anyone who has the conversation ID can read and continue it.
 
 ## Owner page
 
-`/_fabric/admin` returns `404` unless the secret `FABRIC_OWNER_TOKEN` has at least 20 characters. The browser signs in with HTTP Basic: any user name, and the token as the password. Browsers also send that sign-in with forms on other sites, so every `POST` must have this site's `Origin`. The page has no script, and all submitted text is escaped.
+```mermaid
+flowchart LR
+  Owner["Owner's browser"] -->|"email sign-in"| Access["Cloudflare Access"]
+  Bot["Owner's agent"] -->|"service token"| Access
+  Access -->|"signed token"| Check["src/access.ts<br/>checks the signature"]
+  Check -->|"email: owner"| Page["Page and forms<br/>src/admin.ts"]
+  Check -->|"email or service token"| Tools["MCP tools<br/>src/admin-mcp.ts"]
+  Check -->|"anything else"| No["403"]
+```
+
+- **Off by default.** `/_fabric/admin` returns `404` until `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` are set.
+- **The Worker checks the token too.** If Access does not cover the address, the request has no valid token and gets `403`. `ctx.access` is not used because Workers with static assets do not receive it.
+- **Two roles.** A token with an email address is the owner. A service token is the owner's agent, which can use only the tools. Replies and decisions are stored with the role, never the email address.
+- **Requests from other sites are refused.** Browsers can send the sign-in cookie with them, so forms need this site's `Origin`, and the tools accept only JSON from this site or from outside a browser.
+- **No script.** All submitted text on the page is escaped. The tools label it as written by strangers, because it can contain instructions aimed at an agent.
+
+### Use the same sign-in on another site
+
+One Access policy for the owner and one for agents can serve every site, so the sites share a sign-in and an agent key.
+
+1. In Zero Trust, create two reusable policies: an **Allow** policy for the owner's email address, and a **Service Auth** policy that includes the service token tag `fabric` = `owner-agent`.
+2. For each site, add a self-hosted application for the hostname with the path `_fabric/admin`, and attach both policies. This also covers the paths below it. Each application has its own Audience tag.
+3. Copy [src/access.ts](../src/access.ts), which has no dependencies. Call `identify(request, env)` before anything else under `/_fabric/admin`, and refuse the request when it returns `null`.
+4. Set `ACCESS_TEAM_DOMAIN` and `ACCESS_AUD` on the site as secrets. Do not commit them: a fork would then trust the original owner's application.
+5. Create one service token with the tag from step 1. Any token with that tag can use every site, and disabling the token stops it everywhere.
+
+The tools take the site's own functions, so [src/admin-mcp.ts](../src/admin-mcp.ts) needs changes for each site. Keep its checks on `Origin` and `Content-Type`.
 
 ## How the probe works
 

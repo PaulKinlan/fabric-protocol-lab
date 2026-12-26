@@ -14,8 +14,11 @@
   },
   "cloudflare": {
     "bindings": {
-      "FABRIC_OWNER_TOKEN": {
-        "description": "Password for the owner page at `/_fabric/admin`, where you read and answer messages. Use at least 20 random characters. Leave it empty for no owner page."
+      "ACCESS_TEAM_DOMAIN": {
+        "description": "Your Cloudflare Access team domain, such as `example.cloudflareaccess.com`. Turns on the owner page at `/_fabric/admin`, where you read and answer messages. Leave it empty for no owner page."
+      },
+      "ACCESS_AUD": {
+        "description": "The Audience (AUD) tag of the Access application that protects `/_fabric/admin`. Leave it empty for no owner page."
       }
     }
   },

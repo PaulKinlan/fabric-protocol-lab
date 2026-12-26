@@ -1,2 +1,4 @@
-# Password for the owner page at /_fabric/admin. At least 20 characters. Leave empty for no owner page.
-FABRIC_OWNER_TOKEN=
+# Cloudflare Access settings for the owner page at /_fabric/admin. Leave them empty for no owner page.
+# The team domain, such as example.cloudflareaccess.com, and the Access application's Audience (AUD) tag.
+ACCESS_TEAM_DOMAIN=
+ACCESS_AUD=

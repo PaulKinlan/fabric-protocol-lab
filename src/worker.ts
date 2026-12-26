@@ -1,3 +1,4 @@
+import type { AccessConfig } from "./access.ts";
 import { handleAdmin } from "./admin.ts";
 import { discoverFabricEndpoints, isValidSha256Hex, sanitizeRepoPath, sha256Hex } from "./protocol.ts";
 import { assertSafePublicHttpsUrl, ProbeSecurityError, readBodyWithCap, safeFetchText } from "./ssrf.ts";
@@ -5,12 +6,11 @@ import { FabricLabStore, type PullRequestRecord } from "./store.ts";
 
 export { FabricLabStore };
 
-export interface Env {
+// The Access settings turn on the owner page at /_fabric/admin.
+export interface Env extends AccessConfig {
   FABRIC_STORE: DurableObjectNamespace<FabricLabStore>;
   ASSETS: Fetcher;
   AI?: Ai;
-  // Turns on the owner page at /_fabric/admin. At least 20 characters.
-  FABRIC_OWNER_TOKEN?: string;
 }
 
 const FABRIC_PROTOCOL_URL = "https://fabric.stevekrouse.com/protocol";
@@ -105,7 +105,7 @@ function renderForkPage(origin: string, version: number): string {
     <section class="panel">
       <h2>Deploy your own copy</h2>
       <p><a class="button primary" href="${DEPLOY_URL}">Deploy to Cloudflare</a></p>
-      <p>Copies the code from GitHub into your own GitHub account and runs it in your own Cloudflare account, with its own storage. To read messages on your copy, give <code>FABRIC_OWNER_TOKEN</code> a password of at least 20 characters, then open <code>/_fabric/admin</code>.</p>
+      <p>Copies the code from GitHub into your own GitHub account and runs it in your own Cloudflare account, with its own storage. To read messages on your copy, protect <code>/_fabric/admin</code> with Cloudflare Access. The <a href="https://github.com/PaulKinlan/fabric-protocol-lab#owner-page">README</a> has the steps.</p>
     </section>
     <section class="panel">
       <h2>1. Inspect the manifest</h2>
@@ -481,7 +481,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
 
     // Owner page: read and answer the inbox, and record what became of each submission
     if (pathname === "/_fabric/admin" || pathname.startsWith("/_fabric/admin/")) {
-      return handleAdmin(request, env.FABRIC_OWNER_TOKEN, store);
+      return handleAdmin(request, env, store);
     }
 
     // Version history
@@ -560,7 +560,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       if (method === "GET") {
         // The owner's answer is for the sender, who reads it at the status address.
         const pullRequests = (await store.listPullRequests()) as unknown as PullRequestRecord[];
-        return jsonResponse({ pullRequests: pullRequests.map((pr) => ({ ...pr, answer: undefined })) });
+        return jsonResponse({ pullRequests: pullRequests.map((pr) => ({ ...pr, answer: undefined, decidedBy: undefined })) });
       }
       if (method === "POST") {
         const { bytes, truncated } = await readBodyWithCap(request.body, MAX_PR_BYTES);
@@ -683,7 +683,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
           help: 'To suggest new words for this document, POST JSON to /api/suggest: {"old": "words that are in `text` exactly once, all on one line", "new": "the replacement text", "note": "why, up to 200 characters"}. No account required. Suggestions remain pending until reviewed.',
           text: state.text,
           pendingCount: state.pendingCount,
-          recent: state.recent,
+          recent: state.recent.map((s) => ({ ...s, decidedBy: undefined })),
         });
       }
       if (method === "POST") {

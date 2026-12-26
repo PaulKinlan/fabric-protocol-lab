@@ -612,7 +612,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       const token = url.searchParams.get("token") ?? "";
       const res = await store.getPullRequestStatus(Number(prStatusMatch[1]), token);
       if (!res.ok) return jsonResponse({ error: res.error }, res.status);
-      return jsonResponse({ id: res.id, status: res.status, version: res.version }, 200, PUBLIC_CORS);
+      return jsonResponse({ id: res.id, status: res.status, version: res.version, answer: res.answer }, 200, PUBLIC_CORS);
     }
 
     // Agent inbox: new thread or existing thread

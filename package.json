@@ -12,6 +12,13 @@
     "test": "node --test tests/*.test.mjs",
     "check": "npm run typecheck && npm test && npx wrangler deploy --dry-run"
   },
+  "cloudflare": {
+    "bindings": {
+      "FABRIC_OWNER_TOKEN": {
+        "description": "Password for the owner page at `/_fabric/admin`, where you read and answer messages. Use at least 20 random characters. Leave it empty for no owner page."
+      }
+    }
+  },
   "devDependencies": {
     "typescript": "^5.9.3",
     "wrangler": "^4.177.0"

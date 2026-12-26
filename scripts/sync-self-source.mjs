@@ -14,6 +14,7 @@ const SELF_FILES = [
   "wrangler.jsonc",
   "src/worker.ts",
   "src/store.ts",
+  "src/admin.ts",
   "src/protocol.ts",
   "src/ssrf.ts",
   "src/inbox-agent.ts",

@@ -7,7 +7,7 @@ The lab has two jobs:
 1. **Serve the Fabric protocol.** It exposes its own source code, public data, a pull request queue, a suggestion queue and an inbox over HTTP.
 2. **Inspect other Fabric sites.** It fetches a public URL and reports which parts of the protocol that site supports.
 
-It accepts changes from anyone but never applies them. There is no owner account and no merge route. For a runtime that does run and merge submitted code, see [fabric-ewa](https://github.com/PaulKinlan/fabric-ewa/blob/main/docs/ARCHITECTURE.md).
+It accepts changes from anyone but never applies them. The owner can answer messages and record what became of a change, but there is no merge route. For a runtime that does run and merge submitted code, see [fabric-ewa](https://github.com/PaulKinlan/fabric-ewa/blob/main/docs/ARCHITECTURE.md).
 
 ## System overview
 
@@ -42,6 +42,7 @@ One Durable Object instance, named `public-lab-v1`, holds all state. Every read 
 
 | File | Responsibility |
 | --- | --- |
+| [src/admin.ts](../src/admin.ts) | Owner page and its sign-in check |
 | [src/worker.ts](../src/worker.ts) | Routing, response headers, body size limits, and the probe steps |
 | [src/store.ts](../src/store.ts) | The Durable Object: schema, versions, queues, inbox and rate limits |
 | [src/protocol.ts](../src/protocol.ts) | Functions with no I/O: hashing, path checks, endpoint discovery and dry-run diffs |
@@ -96,10 +97,14 @@ flowchart TD
 ```
 
 - **Nothing here runs or publishes submitted content.** `applyChangesDryRun()` edits an in-memory copy to check the patch and produce a diff.
-- **Submissions stay open.** No route merges, closes or deletes them. The status endpoint can report `merged` and `closed`, but nothing sets those values.
+- **Submissions stay open until the owner acts.** The owner page marks a pull request as merged or closed, with an answer that its sender sees at the `statusUrl`. The change itself is merged on GitHub. No route deletes anything.
 - **Pull request status needs a token.** `POST /_fabric/pull-requests` returns a `statusUrl` containing a random token. The queue itself is public.
 - **Inbox replies come from Workers AI.** The prompt contains the question, up to eight earlier messages and up to 20,000 characters of the live source. If both models fail, or there is no AI binding, a keyword-based reply is returned instead.
 - **An inbox conversation is protected only by its URL.** Anyone who has the conversation ID can read and continue it.
+
+## Owner page
+
+`/_fabric/admin` returns `404` unless the secret `FABRIC_OWNER_TOKEN` has at least 20 characters. The browser signs in with HTTP Basic: any user name, and the token as the password. Browsers also send that sign-in with forms on other sites, so every `POST` must have this site's `Origin`. The page has no script, and all submitted text is escaped.
 
 ## How the probe works
 
@@ -207,7 +212,8 @@ A sender is an IPv4 address or the first four groups of an IPv6 address.
 
 ## Known limitations
 
-- **No moderation.** Pull requests and suggestions are public as soon as they are sent, and there is no way to hide or remove one.
+- **No hiding.** Pull requests and suggestions are public as soon as they are sent. The owner can close one but not hide or remove it.
+- **No notifications.** The owner has to open the owner page to see new messages. A sender has to open their conversation to see a reply.
 - **Shared daily limits.** A few senders can use up the total for everyone.
 - **No expiry.** Submissions and inbox conversations are kept indefinitely.
 - **Data exports are not versioned.** `/_fabric/data/1` returns today's counts, whichever version is requested.
@@ -215,4 +221,4 @@ A sender is an IPv4 address or the first four groups of an IPv6 address.
 
 ## Deployment
 
-Deployment is manual: `npm run deploy`. Run `npm run sync:self` first if a published file changed, then `npm run check`.
+A push to `main` deploys through Workers Builds. `npm run deploy` does it by hand. Run `npm run sync:self` first if a published file changed, then `npm run check`.

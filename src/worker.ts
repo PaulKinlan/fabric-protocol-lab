@@ -1,6 +1,7 @@
+import { handleAdmin } from "./admin.ts";
 import { discoverFabricEndpoints, isValidSha256Hex, sanitizeRepoPath, sha256Hex } from "./protocol.ts";
 import { assertSafePublicHttpsUrl, ProbeSecurityError, readBodyWithCap, safeFetchText } from "./ssrf.ts";
-import { FabricLabStore } from "./store.ts";
+import { FabricLabStore, type PullRequestRecord } from "./store.ts";
 
 export { FabricLabStore };
 
@@ -8,9 +9,12 @@ export interface Env {
   FABRIC_STORE: DurableObjectNamespace<FabricLabStore>;
   ASSETS: Fetcher;
   AI?: Ai;
+  // Turns on the owner page at /_fabric/admin. At least 20 characters.
+  FABRIC_OWNER_TOKEN?: string;
 }
 
 const FABRIC_PROTOCOL_URL = "https://fabric.stevekrouse.com/protocol";
+const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/PaulKinlan/fabric-protocol-lab";
 const MAX_PR_BYTES = 256 * 1024;
 const MAX_INBOX_BYTES = 20 * 1024;
 
@@ -98,6 +102,11 @@ function renderForkPage(origin: string, version: number): string {
     <p><a href="/">← Back to Fabric Protocol Lab</a></p>
     <h1>Fork this Fabric lab</h1>
     <p class="subtitle">Download version ${version} of the content-addressed source tree, verify every SHA-256 hash, and run your own copy on Cloudflare Workers.</p>
+    <section class="panel">
+      <h2>Deploy your own copy</h2>
+      <p><a class="button primary" href="${DEPLOY_URL}">Deploy to Cloudflare</a></p>
+      <p>Copies the code from GitHub into your own GitHub account and runs it in your own Cloudflare account, with its own storage. To read messages on your copy, give <code>FABRIC_OWNER_TOKEN</code> a password of at least 20 characters, then open <code>/_fabric/admin</code>.</p>
+    </section>
     <section class="panel">
       <h2>1. Inspect the manifest</h2>
       <pre><code>curl -sS -H "Accept: application/json" ${origin}/_fabric
@@ -470,6 +479,11 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       return textResponse(help, 200, { Vary: "Accept", ...PUBLIC_CORS });
     }
 
+    // Owner page: read and answer the inbox, and record what became of each submission
+    if (pathname === "/_fabric/admin" || pathname.startsWith("/_fabric/admin/")) {
+      return handleAdmin(request, env.FABRIC_OWNER_TOKEN, store);
+    }
+
     // Version history
     if (pathname === "/_fabric/versions" && method === "GET") {
       return jsonResponse(await store.listVersions());
@@ -544,7 +558,9 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     // Pull requests: list & submit
     if (pathname === "/_fabric/pull-requests") {
       if (method === "GET") {
-        return jsonResponse({ pullRequests: await store.listPullRequests() });
+        // The owner's answer is for the sender, who reads it at the status address.
+        const pullRequests = (await store.listPullRequests()) as unknown as PullRequestRecord[];
+        return jsonResponse({ pullRequests: pullRequests.map((pr) => ({ ...pr, answer: undefined })) });
       }
       if (method === "POST") {
         const { bytes, truncated } = await readBodyWithCap(request.body, MAX_PR_BYTES);

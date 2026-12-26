@@ -44,6 +44,7 @@ flowchart LR
 | `/api/suggest` | `GET` / `POST` | Word-level suggestion endpoint matching `stevekrouse.com/<page>/api/suggest` |
 | `/_fabric/inbox` | `POST` | Plain-text question, answered by Workers AI from the live source files and stored in SQLite |
 | `/_fabric/inbox/:conversation` | `GET` / `POST` | Read or continue an inbox conversation thread |
+| `/_fabric/admin` | `GET` / `POST` | Owner page. `404` unless `FABRIC_OWNER_TOKEN` is set |
 | `/api/probe` | `POST` | SSRF-guarded remote Fabric protocol inspector (`{ "url": "https://..." }`) |
 
 ## Local development
@@ -56,7 +57,16 @@ npm test
 npm run dev
 ```
 
+## Owner page
+
+`/_fabric/admin` shows the inbox, pull requests and suggestions. The owner can reply to a conversation, mark a pull request as merged or closed with an answer for its sender, and close suggestions. None of this changes code.
+
+To turn it on, set the secret `FABRIC_OWNER_TOKEN` to at least 20 random characters, with `npx wrangler secret put FABRIC_OWNER_TOKEN` or in the Cloudflare dashboard. Sign in with any user name, and the token as the password.
+
 ## Deploy
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/PaulKinlan/fabric-protocol-lab)
+
 
 ```sh
 npm run sync:self   # if you changed README.md, package.json, wrangler.jsonc, or a file in src/ or public/

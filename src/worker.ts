@@ -440,11 +440,12 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     }
 
     // Fabric discovery manifest
-    if (pathname === "/_fabric" && method === "GET") {
+    // /llms.txt says the same in plain words, for an agent that only knows to look there.
+    if ((pathname === "/_fabric" || pathname === "/llms.txt") && method === "GET") {
       const live = await store.getLiveVersion();
-      const wantsJson =
+      const wantsJson = pathname === "/_fabric" && (
         url.searchParams.get("format") === "json" ||
-        /\bjson\b/i.test(request.headers.get("accept") ?? "");
+        /\bjson\b/i.test(request.headers.get("accept") ?? ""));
       const help = buildFabricHelp(origin, live.id);
       if (wantsJson) {
         return jsonResponse(

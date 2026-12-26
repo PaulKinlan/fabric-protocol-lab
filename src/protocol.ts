@@ -145,16 +145,17 @@ function summarizeLineDiff(path: string, before: string | undefined, after: stri
   const aLines = before.split("\n");
   const bLines = after.split("\n");
   const out: string[] = [`--- a/${path}`, `+++ b/${path}`];
-  const maxLen = Math.max(aLines.length, bLines.length);
-  let shown = 0;
-  for (let i = 0; i < maxLen && shown < 24; i++) {
-    const a = aLines[i];
-    const b = bLines[i];
-    if (a === b) continue;
-    out.push(`@@ line ${i + 1} @@`);
-    if (a !== undefined) out.push(`-${a}`);
-    if (b !== undefined) out.push(`+${b}`);
-    shown++;
+  // Skip what's the same before and after the change, so an added line doesn't make every line below it look changed.
+  let start = 0;
+  while (start < Math.min(aLines.length, bLines.length) && aLines[start] === bLines[start]) start++;
+  let same = 0;
+  while (same < Math.min(aLines.length, bLines.length) - start && aLines[aLines.length - 1 - same] === bLines[bLines.length - 1 - same]) same++;
+  const removed = aLines.slice(start, aLines.length - same);
+  const added = bLines.slice(start, bLines.length - same);
+  if (removed.length || added.length) {
+    out.push(`@@ line ${start + 1} @@`, ...removed.slice(0, 24).map((l) => `-${l}`), ...added.slice(0, 24).map((l) => `+${l}`));
+    const left = Math.max(0, removed.length - 24) + Math.max(0, added.length - 24);
+    if (left > 0) out.push(`(${left} more changed lines not shown)`);
   }
   if (out.length === 2) out.push("(no textual difference)");
   return out.join("\n");

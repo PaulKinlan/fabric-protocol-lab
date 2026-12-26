@@ -121,14 +121,32 @@ const probeSubmit = document.getElementById("probe-submit");
 const probeStatus = document.getElementById("probe-status");
 const probeResults = document.getElementById("probe-results");
 
+function formatRawStep(raw) {
+  const headerLines = Object.entries(raw.headers ?? {}).map(([k, v]) => `${k}: ${v}`);
+  const head = headerLines.length ? `${headerLines.join("\n")}\n\n` : "";
+  const tail = raw.truncated ? "\n\n… (truncated)" : "";
+  return `${head}${raw.body ?? ""}${tail}`;
+}
+
 async function runBrowserCorsProbe(targetUrl) {
   const steps = [];
-  const fabricGuess = new URL("_fabric", targetUrl.endsWith("/") ? targetUrl : `${targetUrl}/`).href;
+  const parsed = new URL(targetUrl);
+  const basePath = parsed.pathname.replace(/\/$/, "");
+  const fabricIdx = basePath.search(/\/_fabric(?:\/|$)/);
+  const fabricGuess = fabricIdx !== -1
+    ? new URL(`${basePath.slice(0, fabricIdx)}/_fabric`, parsed.origin).href
+    : new URL(`${basePath}/_fabric`, parsed.origin).href;
   const started = Date.now();
   try {
     const jsonRes = await fetch(fabricGuess, { headers: { Accept: "application/json" } });
-    const manifest = await jsonRes.json();
+    const rawBody = await jsonRes.text();
+    const manifest = JSON.parse(rawBody);
     const corsOk = jsonRes.status === 200;
+    const rawHeaders = {};
+    for (const k of ["content-type", "link", "vary", "access-control-allow-origin", "etag", "cache-control"]) {
+      const v = jsonRes.headers.get(k);
+      if (v !== null) rawHeaders[k] = v;
+    }
     steps.push({
       name: "1. Direct browser CORS GET /_fabric (JSON)",
       url: fabricGuess,
@@ -137,6 +155,8 @@ async function runBrowserCorsProbe(targetUrl) {
       elapsedMs: Date.now() - started,
       detail: `Same-account workers.dev blocked server-side fetch (Cloudflare 1042), so the browser probed directly via CORS · app: ${String(manifest.app ?? "(unset)")} · version ${String(manifest.version ?? "?")}`,
       data: manifest,
+      raw: { headers: rawHeaders, body: rawBody.slice(0, 12_000), ...(rawBody.length > 12_000 ? { truncated: true } : {}) },
+      defaultView: "raw",
     });
     if (typeof manifest.source === "string") {
       const srcUrl = new URL(manifest.source, fabricGuess).href;
@@ -231,7 +251,27 @@ async function runProbe(url, { sync = true } = {}) {
         el("p", { className: "step-url", textContent: step.url }),
         el("p", { className: "step-detail", textContent: step.detail }),
       ]);
-      if (step.data !== undefined && step.data !== null) {
+      const hasRaw = Boolean(step.raw && typeof step.raw.body === "string");
+      const hasData = step.data !== undefined && step.data !== null;
+      if (hasRaw && hasData) {
+        let mode = step.defaultView === "parsed" ? "parsed" : "raw";
+        const codeEl = el("code", { textContent: mode === "raw" ? formatRawStep(step.raw) : JSON.stringify(step.data, null, 2) });
+        const rawBtn = el("button", { type: "button", className: "step-view-btn", "aria-pressed": mode === "raw" ? "true" : "false", textContent: "Raw response" });
+        const parsedBtn = el("button", { type: "button", className: "step-view-btn", "aria-pressed": mode === "parsed" ? "true" : "false", textContent: "Parsed JSON" });
+        const setMode = (next) => {
+          mode = next;
+          rawBtn.setAttribute("aria-pressed", mode === "raw" ? "true" : "false");
+          parsedBtn.setAttribute("aria-pressed", mode === "parsed" ? "true" : "false");
+          codeEl.textContent = mode === "raw" ? formatRawStep(step.raw) : JSON.stringify(step.data, null, 2);
+          postEmbedHeight();
+        };
+        rawBtn.addEventListener("click", () => setMode("raw"));
+        parsedBtn.addEventListener("click", () => setMode("parsed"));
+        card.appendChild(el("div", { className: "step-view-bar" }, [rawBtn, parsedBtn]));
+        card.appendChild(el("pre", {}, [codeEl]));
+      } else if (hasRaw) {
+        card.appendChild(el("pre", {}, [el("code", { textContent: formatRawStep(step.raw) })]));
+      } else if (hasData) {
         card.appendChild(el("pre", {}, [el("code", { textContent: JSON.stringify(step.data, null, 2) })]));
       }
       probeResults.appendChild(card);

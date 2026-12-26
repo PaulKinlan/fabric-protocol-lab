@@ -153,6 +153,41 @@ interface ProbeStep {
   elapsedMs?: number;
   detail: string;
   data?: unknown;
+  raw?: { headers: Record<string, string>; body: string; truncated?: boolean };
+  defaultView?: "raw" | "parsed";
+}
+
+const PROBE_HEADER_KEYS = [
+  "content-type",
+  "link",
+  "vary",
+  "access-control-allow-origin",
+  "etag",
+  "cache-control",
+  "location",
+  "x-fabric-version",
+  "retry-after",
+];
+
+function pickProbeHeaders(headers: Headers): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const key of PROBE_HEADER_KEYS) {
+    const val = headers.get(key);
+    if (val !== null) out[key] = val;
+  }
+  return out;
+}
+
+function buildRawStep(
+  res: { headers: Headers; bodyText: string; truncated?: boolean },
+  maxChars = 12_000,
+): { headers: Record<string, string>; body: string; truncated?: boolean } {
+  const truncated = Boolean(res.truncated || res.bodyText.length > maxChars);
+  return {
+    headers: pickProbeHeaders(res.headers),
+    body: res.bodyText.slice(0, maxChars),
+    ...(truncated ? { truncated: true } : {}),
+  };
 }
 
 async function runLiveProbe(targetUrl: string, selfOrigin: string, env: Env): Promise<{ ok: boolean; target: string; steps: ProbeStep[]; summary: Record<string, unknown> }> {
@@ -223,6 +258,8 @@ async function runLiveProbe(targetUrl: string, selfOrigin: string, env: Env): Pr
         ? `Target is already a /_fabric endpoint; probing ${discovery.resolvedFabricUrl} directly.`
         : "No explicit rel=fabric header or tag; falling back to /_fabric.",
     data: discovery,
+    raw: buildRawStep(pageResult, 4000),
+    defaultView: "parsed",
   });
 
   if (!discovery.resolvedFabricUrl) {
@@ -245,6 +282,8 @@ async function runLiveProbe(targetUrl: string, selfOrigin: string, env: Env): Pr
         vary: textManifest.headers.get("vary"),
         preview: textManifest.bodyText.slice(0, 1200),
       },
+      raw: buildRawStep(textManifest, 12_000),
+      defaultView: "raw",
     });
   } catch (err) {
     steps.push({
@@ -282,6 +321,8 @@ async function runLiveProbe(targetUrl: string, selfOrigin: string, env: Env): Pr
         ? `Version ${String(manifestJson?.version ?? "?")} · app: ${String(manifestJson?.app ?? "(unset)")} · CORS *: ${corsReadOnly} · advertised keys: ${Object.keys(manifestJson ?? {}).join(", ")}`
         : "Response was not valid JSON.",
       data: { ...(manifestJson ?? {}), corsReadOnly },
+      raw: buildRawStep(jsonRes, 12_000),
+      defaultView: "raw",
     });
     if (manifestJson) {
       summary.app = manifestJson.app ?? null;
@@ -304,52 +345,78 @@ async function runLiveProbe(targetUrl: string, selfOrigin: string, env: Env): Pr
   if (sourcePath) {
     const sourceUrl = new URL(sourcePath, discovery.resolvedFabricUrl).href;
     try {
-      const srcRes = await fetchText(sourceUrl, { accept: "application/json", maxBytes: 512 * 1024 });
-      const fileMap = JSON.parse(srcRes.bodyText) as Record<string, unknown>;
-      const entries = Object.entries(fileMap);
-      const validHashes = entries.every(([, h]) => isValidSha256Hex(h));
-      const topFolders = new Map<string, number>();
-      for (const [p] of entries) {
-        const key = p.includes("/") ? p.split("/")[0] : "(root)";
-        topFolders.set(key, (topFolders.get(key) ?? 0) + 1);
+      const srcRes = await fetchText(sourceUrl, { accept: "application/json", maxBytes: 4 * 1024 * 1024 });
+      if (srcRes.status !== 200) {
+        steps.push({
+          name: "4. Source manifest & SHA-256 spot check",
+          url: srcRes.finalUrl,
+          status: srcRes.status,
+          ok: false,
+          elapsedMs: srcRes.elapsedMs,
+          detail: `HTTP ${srcRes.status} (${srcRes.headers.get("content-type") ?? "unknown"})`,
+          raw: buildRawStep(srcRes, 4000),
+          defaultView: "raw",
+        });
+      } else if (srcRes.truncated) {
+        steps.push({
+          name: "4. Source manifest & SHA-256 spot check",
+          url: srcRes.finalUrl,
+          status: "TRUNCATED",
+          ok: false,
+          elapsedMs: srcRes.elapsedMs,
+          detail: "Source manifest exceeded 4 MiB probe limit.",
+          raw: buildRawStep(srcRes, 4000),
+          defaultView: "raw",
+        });
+      } else {
+        const fileMap = JSON.parse(srcRes.bodyText) as Record<string, unknown>;
+        const entries = Object.entries(fileMap);
+        const validHashes = entries.every(([, h]) => isValidSha256Hex(h));
+        const topFolders = new Map<string, number>();
+        for (const [p] of entries) {
+          const key = p.includes("/") ? p.split("/")[0] : "(root)";
+          topFolders.set(key, (topFolders.get(key) ?? 0) + 1);
+        }
+
+        summary.fileCount = entries.length;
+        summary.allHashesValidSha256 = validHashes;
+
+        let verifiedSample: { path: string; expected: string; actual: string; match: boolean; contentType: string | null } | null = null;
+        const sampleEntry =
+          entries.find(([p]) => p === "README.md") ??
+          entries.find(([p]) => p.endsWith(".md") || p.endsWith(".css") || p.endsWith(".js"));
+        if (sampleEntry && typeof sampleEntry[1] === "string") {
+          const [samplePath, expectedHash] = sampleEntry;
+          const encodedPath = samplePath.split("/").map(encodeURIComponent).join("/");
+          const sampleUrl = `${sourceUrl.replace(/\/$/, "")}/${encodedPath}`;
+          const fileRes = await fetchText(sampleUrl, { accept: "text/plain,*/*", maxBytes: 256 * 1024 });
+          const actualHash = await sha256Hex(fileRes.bodyText);
+          verifiedSample = {
+            path: samplePath,
+            expected: expectedHash,
+            actual: actualHash,
+            match: !fileRes.truncated && actualHash === expectedHash,
+            contentType: fileRes.headers.get("content-type"),
+          };
+        }
+
+        steps.push({
+          name: "4. Source manifest & SHA-256 spot check",
+          url: srcRes.finalUrl,
+          status: srcRes.status,
+          ok: srcRes.status === 200 && validHashes && (verifiedSample ? verifiedSample.match : true),
+          elapsedMs: srcRes.elapsedMs,
+          detail: `${entries.length} files across ${topFolders.size} top-level group(s) · valid SHA-256 map: ${validHashes}${verifiedSample ? ` · ${verifiedSample.path} hash match: ${verifiedSample.match}` : ""}`,
+          data: {
+            fileCount: entries.length,
+            allHashesValidSha256: validHashes,
+            topGroups: Object.fromEntries([...topFolders.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12)),
+            verifiedSample,
+          },
+          raw: buildRawStep(srcRes, 6000),
+          defaultView: "parsed",
+        });
       }
-
-      summary.fileCount = entries.length;
-      summary.allHashesValidSha256 = validHashes;
-
-      let verifiedSample: { path: string; expected: string; actual: string; match: boolean; contentType: string | null } | null = null;
-      const sampleEntry =
-        entries.find(([p]) => p === "README.md") ??
-        entries.find(([p]) => p.endsWith(".md") || p.endsWith(".css") || p.endsWith(".js"));
-      if (sampleEntry && typeof sampleEntry[1] === "string") {
-        const [samplePath, expectedHash] = sampleEntry;
-        const encodedPath = samplePath.split("/").map(encodeURIComponent).join("/");
-        const sampleUrl = `${sourceUrl.replace(/\/$/, "")}/${encodedPath}`;
-        const fileRes = await fetchText(sampleUrl, { accept: "text/plain,*/*", maxBytes: 256 * 1024 });
-        const actualHash = await sha256Hex(fileRes.bodyText);
-        verifiedSample = {
-          path: samplePath,
-          expected: expectedHash,
-          actual: actualHash,
-          match: !fileRes.truncated && actualHash === expectedHash,
-          contentType: fileRes.headers.get("content-type"),
-        };
-      }
-
-      steps.push({
-        name: "4. Source manifest & SHA-256 spot check",
-        url: srcRes.finalUrl,
-        status: srcRes.status,
-        ok: srcRes.status === 200 && validHashes && (verifiedSample ? verifiedSample.match : true),
-        elapsedMs: srcRes.elapsedMs,
-        detail: `${entries.length} files across ${topFolders.size} top-level group(s) · valid SHA-256 map: ${validHashes}${verifiedSample ? ` · ${verifiedSample.path} hash match: ${verifiedSample.match}` : ""}`,
-        data: {
-          fileCount: entries.length,
-          allHashesValidSha256: validHashes,
-          topGroups: Object.fromEntries([...topFolders.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12)),
-          verifiedSample,
-        },
-      });
     } catch (err) {
       steps.push({
         name: "4. Source manifest & SHA-256 spot check",
@@ -386,6 +453,8 @@ async function runLiveProbe(targetUrl: string, selfOrigin: string, env: Env): Pr
         elapsedMs: sugRes.elapsedMs,
         detail: sugSummary,
         data: sugPreview,
+        raw: buildRawStep(sugRes, 8000),
+        defaultView: "raw",
       });
     } catch (err) {
       steps.push({
@@ -412,6 +481,8 @@ async function runLiveProbe(targetUrl: string, selfOrigin: string, env: Env): Pr
         elapsedMs: dataRes.elapsedMs,
         detail: `${dataRes.byteLength} bytes exported`,
         data: JSON.parse(dataRes.bodyText),
+        raw: buildRawStep(dataRes, 8000),
+        defaultView: "raw",
       });
     } catch (err) {
       steps.push({

@@ -17,6 +17,8 @@ const FABRIC_PROTOCOL_URL = "https://fabric.stevekrouse.com/protocol";
 const DEPLOY_URL = "https://deploy.workers.cloudflare.com/?url=https://github.com/PaulKinlan/fabric-protocol-lab";
 const MAX_PR_BYTES = 256 * 1024;
 const MAX_INBOX_BYTES = 20 * 1024;
+// chrome-platform-showcase.com lists 10,534 files in 1.5 MB.
+const MAX_PROBE_SOURCE_LIST_BYTES = 2 * 1024 * 1024;
 
 const BASE_SECURITY_HEADERS: Record<string, string> = {
   "X-Content-Type-Options": "nosniff",
@@ -304,7 +306,13 @@ async function runLiveProbe(targetUrl: string, selfOrigin: string, env: Env): Pr
   if (sourcePath) {
     const sourceUrl = new URL(sourcePath, discovery.resolvedFabricUrl).href;
     try {
-      const srcRes = await fetchText(sourceUrl, { accept: "application/json", maxBytes: 512 * 1024 });
+      const srcRes = await fetchText(sourceUrl, { accept: "application/json", maxBytes: MAX_PROBE_SOURCE_LIST_BYTES });
+      if (srcRes.status !== 200) {
+        throw new Error(`The site answered ${srcRes.status}: ${srcRes.bodyText.trim().slice(0, 200)}`);
+      }
+      if (srcRes.truncated) {
+        throw new Error("The source list is longer than the 2 MB this probe reads, so its files were not checked.");
+      }
       const fileMap = JSON.parse(srcRes.bodyText) as Record<string, unknown>;
       const entries = Object.entries(fileMap);
       const validHashes = entries.every(([, h]) => isValidSha256Hex(h));

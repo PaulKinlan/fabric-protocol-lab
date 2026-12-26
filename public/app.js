@@ -123,7 +123,9 @@ const probeResults = document.getElementById("probe-results");
 
 async function runBrowserCorsProbe(targetUrl) {
   const steps = [];
-  const fabricGuess = new URL("_fabric", targetUrl.endsWith("/") ? targetUrl : `${targetUrl}/`).href;
+  // Keep an address that already points at /_fabric, as the server probe does.
+  const { origin, pathname } = new URL(targetUrl);
+  const fabricGuess = `${origin}${pathname.replace(/\/_fabric(\/.*)?$|\/$/, "")}/_fabric`;
   const started = Date.now();
   try {
     const jsonRes = await fetch(fabricGuess, { headers: { Accept: "application/json" } });

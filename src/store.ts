@@ -58,6 +58,23 @@ function constantTimeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
+// This site has no owner sign-in, so a pull request is merged on GitHub and recorded here.
+// `at` is part of the match so that a fork's own pull requests are never marked.
+export const MERGED_PULL_REQUESTS = [
+  {
+    id: 2,
+    at: 1798273681256,
+    version: 3,
+    answer: "Merged, thank you. /llms.txt now says the same as /_fabric.",
+  },
+  {
+    id: 3,
+    at: 1798273728811,
+    version: 3,
+    answer: "Merged, thank you. A preview that is cut short now also says how many changed lines are missing.",
+  },
+];
+
 export class FabricLabStore extends DurableObject<StoreEnv> {
   private initialized = false;
 
@@ -129,6 +146,21 @@ export class FabricLabStore extends DurableObject<StoreEnv> {
       this.ctx.storage.sql.exec("ALTER TABLE pull_requests ADD COLUMN merged_version INTEGER");
     } catch {
       // Already migrated.
+    }
+
+    try {
+      this.ctx.storage.sql.exec("ALTER TABLE pull_requests ADD COLUMN answer TEXT");
+    } catch {
+      // Already migrated.
+    }
+    for (const m of MERGED_PULL_REQUESTS) {
+      this.ctx.storage.sql.exec(
+        "UPDATE pull_requests SET status = 'merged', merged_version = ?, answer = ? WHERE id = ? AND at = ? AND status IN ('open', 'queued')",
+        m.version,
+        m.answer,
+        m.id,
+        m.at,
+      );
     }
 
     const existing = this.sqlExec<{ id: number }>("SELECT id FROM versions LIMIT 1");
@@ -400,7 +432,7 @@ export class FabricLabStore extends DurableObject<StoreEnv> {
   async getPullRequestStatus(
     prId: number,
     token: string,
-  ): Promise<{ ok: true; id: number; status: "open" | "merged" | "closed"; version: number | null } | { ok: false; status: number; error: string }> {
+  ): Promise<{ ok: true; id: number; status: "open" | "merged" | "closed"; version: number | null; answer: string | null } | { ok: false; status: number; error: string }> {
     await this.ensureReady();
     if (!token) return { ok: false, status: 404, error: "Pull request status not found." };
     const rows = this.sqlExec<{
@@ -408,8 +440,9 @@ export class FabricLabStore extends DurableObject<StoreEnv> {
       status: string;
       status_token: string | null;
       merged_version: number | null;
+      answer: string | null;
     }>(
-      "SELECT id, status, status_token, merged_version FROM pull_requests WHERE id = ? LIMIT 1",
+      "SELECT id, status, status_token, merged_version, answer FROM pull_requests WHERE id = ? LIMIT 1",
       prId,
     );
     if (rows.length === 0 || !rows[0].status_token || !constantTimeEqual(token, rows[0].status_token)) {
@@ -418,7 +451,7 @@ export class FabricLabStore extends DurableObject<StoreEnv> {
     const r = rows[0];
     const prStatus: "open" | "merged" | "closed" =
       r.status === "merged" ? "merged" : r.status === "closed" ? "closed" : "open";
-    return { ok: true, id: r.id, status: prStatus, version: r.merged_version ?? null };
+    return { ok: true, id: r.id, status: prStatus, version: r.merged_version ?? null, answer: r.answer ?? null };
   }
 
   async listSuggestions(): Promise<{ text: string; pendingCount: number; recent: SuggestionRecord[] }> {

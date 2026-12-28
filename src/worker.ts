@@ -328,6 +328,7 @@ async function runLiveProbe(targetUrl: string, selfOrigin: string, env: Env): Pr
       summary.app = manifestJson.app ?? null;
       summary.corsReadOnly = corsReadOnly;
       summary.version = manifestJson.version ?? null;
+      summary.mcp = typeof manifestJson.mcp === "string" ? manifestJson.mcp : null;
       summary.advertisedEndpoints = Object.keys(manifestJson).filter((k) => k !== "help" && k !== "version");
     }
   } catch (err) {
@@ -503,6 +504,18 @@ async function runLiveProbe(targetUrl: string, selfOrigin: string, env: Env): Pr
     });
   }
 
+  // Step 7: Surface advertised MCP endpoint without making an unauthenticated call
+  const mcpPath = typeof manifestJson?.mcp === "string" ? manifestJson.mcp : null;
+  if (mcpPath) {
+    steps.push({
+      name: "7. MCP endpoint",
+      url: new URL(mcpPath, discovery.resolvedFabricUrl).href,
+      status: "ADVERTISED",
+      ok: true,
+      detail: "Streamable HTTP MCP endpoint advertised by /_fabric (typically requires owner or paired-agent auth; skipped unauthenticated call during probe).",
+    });
+  }
+
   const allOk = steps.every((s) => s.ok);
   return { ok: allOk, target: targetUrl, steps, summary };
 }
@@ -546,6 +559,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
             pullRequests: "/_fabric/pull-requests",
             inbox: "/_fabric/inbox",
             suggest: "/api/suggest",
+            mcp: "/_fabric/admin/mcp",
             help,
           },
           200,
